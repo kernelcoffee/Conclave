@@ -20,8 +20,10 @@
   architect's "What you return", with the same four required, and DESIGN_STUDY no longer
   carries `current_state`; the check is first run on known-bad variants as well;
 - the replaced step wording (`analysis confirmed by the user`, the n/a mark) appears in no
-  file that describes the step; the Proposed model placeholder points at the Current state
-  diagram under Analysis; the template and the lead name the same Status values;
+  file that describes the step, the README and every Markdown file under docs/ but the plan
+  documents included; the check is first run on known-bad trees as well; the Proposed model
+  placeholder points at the Current state diagram under Analysis; the template and the lead
+  name the same Status values;
 - plan documents stay local by default: the schema declares `docs.commit_plans` as a boolean
   with default `false` and a description, the lead names `commit_plans`, and no statement that
   made a plan a committed file remains in the lead, the plan template, the init skill or the
@@ -79,16 +81,24 @@
   guardrail the rule cites and no row leaves "Enforced by" empty, and the continue skill's T2
   resume prints each Unknown with what would settle it and the recommendation; the checks are
   first run on known-bad variants as well;
+- each of docs/tutorials/, docs/how-to/, docs/reference/ and docs/explanation/ that exists has
+  a README.md index that links every other Markdown file under it, and the root README.md links
+  that index, by relative inline Markdown links; the check is first run on known-bad trees as
+  well, and reported as not run when docs-link-check.py, whose parser it uses, cannot be loaded;
+- docs/design.md exists, because dev-team.js sends its readers there; the check is first run on
+  a known-bad tree as well;
 - with --base: if anything under plugins/ changed since <ref>, the version changed too,
   because installs from git are cached by version and `claude plugin update` does
   nothing for an unchanged version.
 Exit 1 on any failure.
 """
+import importlib.util
 import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -462,22 +472,85 @@ if len(errors) == errors_before_shapes:
     ok(f"ANALYSIS names the same {len(ANALYSIS_FIELDS)} fields in both scripts and architect.md, DESIGN_STUDY has no "
        f"current_state ({len(BAD_SHAPES)} bad layouts rejected)")
 
+
+def markdown_files(directory):
+    """Every Markdown file under directory, at any depth, sorted."""
+    return sorted(path for path in directory.rglob("*")
+                  if path.suffix.lower() in (".md", ".markdown") and path.is_file())
+
+
+def problems_on_tree(check, files):
+    """What check(root) returns on a temporary tree holding files (relative path -> text)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for rel, text in files.items():
+            path = root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        return check(root)
+
+
 # The step was first named `analysis confirmed by the user` and marked `(n/a: ...)` when
 # skipped; the user replaced both with the outcome after a colon, so a skipped checkpoint
 # never reads as confirmed. Neither wording may come back in a file that describes the step.
-errors_before_old_wording = len(errors)
+# The documentation may describe it in any file under docs/; plan documents are the working
+# papers of one task, local by default, and may quote the old wording.
 old_step = "analysis " + "confirmed by the user"
 old_mark = "(" + "n/a"
-for path in [PLUGIN / "templates" / "plan.md", PLUGIN / "agents" / "lead.md",
-             PLUGIN / "skills" / "plan" / "SKILL.md", PLUGIN / "skills" / "continue" / "SKILL.md",
-             PLUGIN / "skills" / "writing-docs" / "SKILL.md", ROOT / "docs" / "design.md", ROOT / "README.md"]:
-    text = path.read_text()
-    for old in (old_step, old_mark):
-        if old in text:
-            fail(f"{path.relative_to(ROOT)}: still uses the replaced wording {old!r}; "
-                 f"write `{ANALYSIS_STEP.removeprefix('- [ ] ')}: <outcome>` instead")
+OLD_WORDING_FILES = [f"plugins/conclave/{rel}" for rel in (
+    "templates/plan.md", "agents/lead.md", "skills/plan/SKILL.md", "skills/continue/SKILL.md",
+    "skills/writing-docs/SKILL.md")] + ["README.md"]
+
+
+def old_wording_problems(root):
+    """Every file of the repository at root that describes the step in the replaced wording."""
+    plans = root / "docs" / "plans"
+    documentation = [path for path in markdown_files(root / "docs") if plans not in path.parents]
+    problems = []
+    for path in [root / rel for rel in OLD_WORDING_FILES] + documentation:
+        text = path.read_text()
+        for old in (old_step, old_mark):
+            if old in text:
+                problems.append(f"{path.relative_to(root)}: still uses the replaced wording {old!r}; "
+                                f"write `{ANALYSIS_STEP.removeprefix('- [ ] ')}: <outcome>` instead")
+    return problems
+
+
+GOOD_WORDING = {rel: f"{ANALYSIS_STEP}: confirmed by the user\n" for rel in [*OLD_WORDING_FILES, "docs/design.md"]}
+GOOD_WORDINGS = {
+    "valid files": GOOD_WORDING,
+    "a plan document with the old wording": {**GOOD_WORDING, "docs/plans/task.md": f"{old_step} {old_mark}: T1)\n"},
+    "a plan document in a subdirectory with the old wording": {
+        **GOOD_WORDING, "docs/plans/2026/task.md": f"{old_step} {old_mark}: T1)\n"},
+}
+# The file that carries the replaced wording, and the wording it carries. Only docs/plans/ holds
+# plan documents: a directory named plans/ elsewhere is documentation.
+BAD_WORDINGS = [(rel, old_step) for rel in [*OLD_WORDING_FILES, "docs/design.md", "docs/reference/exec.md",
+                                            "docs/reference/deep/exec.md", "docs/reference/plans/exec.md",
+                                            "docs/reference/exec.markdown", "docs/reference/EXEC.MD"]]
+BAD_WORDINGS.append(("docs/reference/exec.md", old_mark))
+
+errors_before_old_wording = len(errors)
+for case, files in GOOD_WORDINGS.items():
+    got = problems_on_tree(old_wording_problems, files)
+    if got:
+        fail(f"replaced wording check rejects {case}: {got}")
+for rel, old in BAD_WORDINGS:
+    got = problems_on_tree(old_wording_problems, {**GOOD_WORDING, rel: f"- [x] {old}\n"})
+    if len(got) != 1 or not got[0].startswith(f"{rel}: ") or repr(old) not in got[0]:
+        fail(f"replaced wording check on {old!r} in {rel}: expected one problem naming both, got {got}")
+# Every file and both wordings are reported in one run, not the first one found.
+got = problems_on_tree(old_wording_problems, {
+    **GOOD_WORDING, "README.md": f"{old_step}\n", "docs/reference/exec.md": f"{old_step} {old_mark}: T1)\n"})
+found = sorted((problem.partition(": ")[0], old) for problem in got for old in (old_step, old_mark)
+               if repr(old) in problem)
+if len(got) != 3 or found != sorted([("README.md", old_step), ("docs/reference/exec.md", old_step),
+                                     ("docs/reference/exec.md", old_mark)]):
+    fail(f"replaced wording check on two files, one with both wordings: expected three problems, got {got}")
+for problem in old_wording_problems(ROOT):
+    fail(problem)
 if len(errors) == errors_before_old_wording:
-    ok("no file uses the replaced analysis step wording or its n/a mark")
+    ok(f"no file uses the replaced analysis step wording or its n/a mark ({len(BAD_WORDINGS) + 1} bad trees rejected)")
 
 # Current state moved from the Technical spec into the Analysis; the Proposed model
 # placeholder must still point at its diagram there, or the two diagrams stop being drawn
@@ -1018,8 +1091,6 @@ RUN_JSON_PATH = ".claude/conclave/runs/plan-documents-stay-local.json"
 
 def ignore_line_problems(step_2):
     """Every default ignore line in step_2 that git does not apply as lead.md describes it."""
-    import tempfile
-
     problems = []
     lines = sorted(set(re.findall(r"`(docs/plans/[^`]*)`", step_2)))
     if not lines:
@@ -2547,6 +2618,215 @@ if len(errors) == errors_before_around:
     ok(f"the rules open with how to read their order, are not restated below, cite only guardrails "
        f"{GUARD_REL} has and the README names, and the continue skill prints the recommendation "
        f"({len(BAD_RULES_AROUND)} bad variants rejected)")
+
+
+# The dev-team workflow, in an error text shipped to every install, sends its reader to this page,
+# so it stays at its path whatever becomes of its text.
+DESIGN_REL = "docs/design.md"
+
+
+def design_page_problems(root):
+    """The design page missing from the repository at root, as a list of at most one message."""
+    if (root / DESIGN_REL).is_file():
+        return []
+    return [f"{DESIGN_REL}: missing; plugins/conclave/workflows/dev-team.js sends its readers there"]
+
+
+errors_before_design_page = len(errors)
+got = problems_on_tree(design_page_problems, {DESIGN_REL: "# Moved\n"})
+if got:
+    fail(f"design page check rejects a tree that has the page: {got}")
+got = problems_on_tree(design_page_problems, {"docs/reference/design.md": "# Design\n"})
+if len(got) != 1 or not got[0].startswith(f"{DESIGN_REL}: missing"):
+    fail(f"design page check on a tree without the page: expected one problem naming it, got {got}")
+for problem in design_page_problems(ROOT):
+    fail(problem)
+if len(errors) == errors_before_design_page:
+    ok(f"{DESIGN_REL} exists, where dev-team.js sends its readers (1 bad tree rejected)")
+
+
+def load_link_check(script):
+    """The link check script as a module and no problem, or None and why it cannot be read or parsed."""
+    spec = importlib.util.spec_from_file_location("docs_link_check", script)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    # Only these two are caught: any other error comes from the script's own code, and ends the run
+    # with the traceback that says where.
+    except (OSError, SyntaxError) as error:
+        del sys.modules[spec.name]
+        return None, [f"plugins/conclave/{LINK_CHECK_REL}: cannot be loaded, so the Diátaxis layout is not checked: "
+                      f"{type(error).__name__}: {error}"]
+    return module, []
+
+
+# The files of the tree the script is loaded from, and the error its problem names.
+BAD_LINK_CHECK_LOADS = {
+    "a missing script": ({}, "FileNotFoundError"),
+    "a script that does not parse": ({LINK_CHECK_NAME: "def broken(:\n"}, "SyntaxError"),
+}
+for case, (files, expected) in BAD_LINK_CHECK_LOADS.items():
+    module, got = problems_on_tree(lambda root: load_link_check(root / LINK_CHECK_NAME), files)
+    if module is not None or len(got) != 1 or LINK_CHECK_REL not in got[0] or expected not in got[0]:
+        fail(f"loading {case}: expected one problem naming {LINK_CHECK_REL} and {expected}, got {got}")
+link_check, load_problems = load_link_check(PLUGIN / LINK_CHECK_REL)
+for problem in load_problems:
+    fail(problem)
+
+
+# This repository files its documentation by kind, as the writing pack's Diátaxis section says: a
+# reader goes from the root README to the index of a directory and from there to its files, so a
+# file no index links, or an index the README does not link, cannot be found. A directory that does
+# not exist is no problem: one is created when there is text for it. The links are read with the
+# link check's own parser, so a path in backticks, a fenced code block or a comment is not a link.
+# That parser also returns images and reference definitions, which a reader may not see as a link
+# to the file, so both are removed first: only inline links count, `[text](path)`.
+DIATAXIS_LAYOUT = ["docs/" + name.strip("`/") for name in DIATAXIS_DIRS]
+# The `![alt]` of an inline image. The alt text may hold brackets, one level deep. Without it, the
+# `(path)` left is plain text, and an image inside a link leaves the link around it.
+IMAGE_ALT = re.compile(r"(?<!\\)!\[(?:[^\[\]\\]|\\.|\[(?:[^\[\]\\]|\\.)*\])*\](?=\()")
+
+
+def linked_paths(root, source):
+    """The paths, relative to root, that the Markdown file source links by a relative inline link."""
+    text = link_check.REFERENCE_DEFINITION.sub("", IMAGE_ALT.sub("", (root / source).read_text()))
+    targets = [link_check.split_target(raw) for _, raw in link_check.link_targets(text)]
+    return {link_check.resolve(source, target[0]) for target in targets
+            if target is not None and not target[0].startswith("/")}
+
+
+def diataxis_layout_problems(root):
+    """Every index missing from a Diátaxis directory of the repository at root, every Markdown file
+    its index does not link and every index the root README does not link, one message each."""
+    problems = []
+    for directory in DIATAXIS_LAYOUT:
+        if not (root / directory).is_dir():
+            continue
+        index = f"{directory}/README.md"
+        if not (root / index).is_file():
+            problems.append(f"{index}: missing; `{directory}/` needs an index that links its files")
+        else:
+            linked = linked_paths(root, index)
+            files = [path.relative_to(root).as_posix() for path in markdown_files(root / directory)]
+            problems += [f"{rel}: not linked from {index} by a relative inline link, `[text](path)`"
+                         for rel in files if rel != index and rel not in linked]
+        if index not in linked_paths(root, README_REL):
+            problems.append(f"{index}: not linked from {README_REL} by a relative inline link, `[text](path)`")
+    return problems
+
+
+# Files outside the four directories need no index; a link may carry an anchor.
+GOOD_LAYOUT = {
+    README_REL: "# t\n\n" + "".join(f"- [{rel}]({rel}/README.md)\n" for rel in DIATAXIS_LAYOUT),
+    DESIGN_REL: "# Moved\n",
+    "docs/plans/task.md": "# Task\n",
+    "docs/tutorials/README.md": "# Tutorials\n",
+    "docs/how-to/README.md": "# How-to\n\n- [Add](add.md#steps)\n",
+    "docs/how-to/add.md": "# Add\n\n## Steps\n",
+    "docs/reference/README.md": "# Reference\n\n- [X](x.md)\n- [Y](./deep/y.md)\n",
+    "docs/reference/x.md": "# X\n",
+    "docs/reference/deep/y.md": "# Y\n",
+    "docs/explanation/README.md": "# Explanation\n",
+}
+
+
+def layout_case(rel, old, new):
+    """GOOD_LAYOUT with the one occurrence of old in rel replaced by new."""
+    assert GOOD_LAYOUT[rel].count(old) == 1, (rel, old)
+    return {**GOOD_LAYOUT, rel: GOOD_LAYOUT[rel].replace(old, new)}
+
+
+GOOD_LAYOUTS = {
+    "every file and every index linked": GOOD_LAYOUT,
+    "none of the four directories": {README_REL: "# t\n", DESIGN_REL: "# Design\n"},
+    "an image inside the link": layout_case("docs/reference/README.md", "[X](x.md)", "[![X](x.png)](x.md)"),
+    "a link with a title": layout_case("docs/reference/README.md", "(x.md)", '(x.md "The X file")'),
+    "a link in a table": layout_case("docs/reference/README.md", "- [X](x.md)\n", "| File |\n|---|\n| [X](x.md) |\n\n"),
+    "a file name with a space": {
+        **layout_case("docs/reference/README.md", "- [X](x.md)\n", "- [X](x.md)\n- [Z](z%20z.md)\n"),
+        "docs/reference/z z.md": "# Z\n"},
+    "a file that is not Markdown": {**GOOD_LAYOUT, "docs/reference/x.png": "png\n"},
+}
+X_NOT_LINKED = "docs/reference/x.md: not linked from docs/reference/README.md"
+BAD_LAYOUTS = {
+    "a directory without its index": (
+        {rel: text for rel, text in GOOD_LAYOUT.items() if rel != "docs/how-to/README.md"},
+        "docs/how-to/README.md: missing"),
+    "a file its index does not name": (layout_case("docs/reference/README.md", "- [X](x.md)\n", ""), X_NOT_LINKED),
+    "a file named in plain text": (layout_case("docs/reference/README.md", "[X](x.md)", "x.md"), X_NOT_LINKED),
+    "a file named in backticks": (layout_case("docs/reference/README.md", "[X](x.md)", "`x.md`"), X_NOT_LINKED),
+    "a link in backticks": (layout_case("docs/reference/README.md", "[X](x.md)", "`[X](x.md)`"), X_NOT_LINKED),
+    "a reference definition no link uses": (
+        layout_case("docs/reference/README.md", "- [X](x.md)\n", "\n[x]: x.md\n"), X_NOT_LINKED),
+    "a reference link": (
+        layout_case("docs/reference/README.md", "- [X](x.md)\n", "- [X][x]\n\n[x]: x.md\n"), X_NOT_LINKED),
+    "an image of the file": (layout_case("docs/reference/README.md", "[X](x.md)", "![X](x.md)"), X_NOT_LINKED),
+    "an image with brackets in its text": (
+        layout_case("docs/reference/README.md", "[X](x.md)", "![The [X] file](x.md)"), X_NOT_LINKED),
+    "a link in a fenced code block": (
+        layout_case("docs/reference/README.md", "- [X](x.md)\n", "```\n- [X](x.md)\n```\n\n"), X_NOT_LINKED),
+    "a link in an HTML comment": (
+        layout_case("docs/reference/README.md", "- [X](x.md)\n", "<!-- [X](x.md) -->\n\n"), X_NOT_LINKED),
+    "a link from the repository root": (
+        layout_case("docs/reference/README.md", "(x.md)", "(/docs/reference/x.md)"), X_NOT_LINKED),
+    "a link to a file of the same name elsewhere": (
+        layout_case("docs/reference/README.md", "(x.md)", "(../how-to/x.md)"), X_NOT_LINKED),
+    "a file in a subdirectory not linked": (
+        layout_case("docs/reference/README.md", "- [Y](./deep/y.md)\n", ""),
+        "docs/reference/deep/y.md: not linked from docs/reference/README.md"),
+    "a README.md in a subdirectory not linked": (
+        {**GOOD_LAYOUT, "docs/reference/deep/README.md": "# Deep\n"},
+        "docs/reference/deep/README.md: not linked from docs/reference/README.md"),
+    "a file only the root README links": (
+        {**layout_case("docs/reference/README.md", "- [X](x.md)\n", ""),
+         README_REL: GOOD_LAYOUT[README_REL] + "- [X](docs/reference/x.md)\n"}, X_NOT_LINKED),
+    "a web address that ends with the file name": (
+        layout_case("docs/reference/README.md", "(x.md)", "(https://example.com/x.md)"), X_NOT_LINKED),
+    "a .markdown file not linked": (
+        {**GOOD_LAYOUT, "docs/reference/z.markdown": "# Z\n"},
+        "docs/reference/z.markdown: not linked from docs/reference/README.md"),
+    "an index the root README names in backticks": (
+        layout_case(README_REL, "[docs/explanation](docs/explanation/README.md)", "`docs/explanation/README.md`"),
+        f"docs/explanation/README.md: not linked from {README_REL}"),
+}
+BAD_LAYOUTS.update({
+    f"{rel}/README.md not linked from the root README": (
+        layout_case(README_REL, f"({rel}/README.md)", f"({rel}/)"), f"{rel}/README.md: not linked from {README_REL}")
+    for rel in DIATAXIS_LAYOUT})
+
+# Trees with several problems, and the start of each: one run reports them all, across directories.
+BAD_LAYOUTS_SEVERAL = {
+    "a directory whose index is missing and not linked": (
+        {rel: text for rel, text in layout_case(README_REL, "- [docs/how-to](docs/how-to/README.md)\n", "").items()
+         if rel != "docs/how-to/README.md"},
+        ["docs/how-to/README.md: missing", f"docs/how-to/README.md: not linked from {README_REL}"]),
+    "two files not linked in one directory and one in another": (
+        {**GOOD_LAYOUT, "docs/how-to/README.md": "# How-to\n", "docs/reference/README.md": "# Reference\n"},
+        ["docs/how-to/add.md: not linked", X_NOT_LINKED, "docs/reference/deep/y.md: not linked"]),
+}
+
+if link_check is not None:
+    errors_before_layout = len(errors)
+    for case, files in GOOD_LAYOUTS.items():
+        got = problems_on_tree(diataxis_layout_problems, files)
+        if got:
+            fail(f"diataxis layout check rejects a valid tree, {case}: {got}")
+    for case, (files, expected) in BAD_LAYOUTS.items():
+        got = problems_on_tree(diataxis_layout_problems, files)
+        if len(got) != 1 or not got[0].startswith(expected):
+            fail(f"diataxis layout check on {case}: expected one problem starting {expected!r}, got {got}")
+    for case, (files, starts) in BAD_LAYOUTS_SEVERAL.items():
+        got = problems_on_tree(diataxis_layout_problems, files)
+        if len(got) != len(starts) or not all(any(problem.startswith(start) for problem in got) for start in starts):
+            fail(f"diataxis layout check on {case}: expected one problem for each of {starts}, got {got}")
+    for problem in diataxis_layout_problems(ROOT):
+        fail(problem)
+    if len(errors) == errors_before_layout:
+        present = [rel for rel in DIATAXIS_LAYOUT if (ROOT / rel).is_dir()]
+        ok(f"the README links the index of each Diátaxis directory and each index links its files "
+           f"({len(present)} of {len(DIATAXIS_LAYOUT)} directories present, "
+           f"{len(BAD_LAYOUTS) + len(BAD_LAYOUTS_SEVERAL)} bad trees rejected)")
 
 
 if "--base" in sys.argv:

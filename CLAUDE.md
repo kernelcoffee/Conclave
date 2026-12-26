@@ -7,8 +7,8 @@ Guidance for Claude Code when working in this repository.
 A Claude Code plugin (plus its own single-plugin marketplace) that ships a full software
 team as subagents and a lead that sizes each task before spending tokens. It generalises
 the adversarial dev team that used to be copied into Lectern and SteamSelfGifter.
-`docs/design.md` is the contract between the pieces; read it before changing an agent,
-a skill or a workflow.
+`docs/explanation/` and `docs/reference/` hold the contract between the pieces; read them
+before changing an agent, a skill or a workflow.
 
 ## Layout
 
@@ -33,7 +33,10 @@ plugins/conclave/
   hooks/hooks.json, hooks/guard.py  guardrails the harness enforces (secrets, git, scope); test_guard.py
   templates/conclave.json           profile template
   schemas/conclave.schema.json      profile schema
-docs/design.md                      tiers, model policy, interfaces, conventions
+docs/explanation/                   principles, task lifecycle, review findings, guardrails, agent file conventions
+docs/reference/                     tiers and models, profile, exec and return shapes, roles, commands, gates, stack packs
+docs/how-to/                        update or develop the plugin, check web links, migrate, add a stack
+docs/design.md                      where each section of the former design document went
 ```
 
 ## Commands
@@ -59,14 +62,14 @@ with `const meta`, in a scratch copy.
 
 - Agent bodies carry no project names, paths, commands or framework names. Anything
   project-specific comes from `.claude/conclave.json` through the prompt, or from a stack
-  pack. See "Agent file conventions" in `docs/design.md`.
+  pack. See `docs/explanation/agent-files.md`.
 - The script never decides tier, rounds, lenses or models; the lead does, in `exec`.
   Keep that split when adding a phase.
 - Return shapes (`SPEC`, `PLAN`, `DEV`, `CHALLENGE`, `FINDINGS`, `VERDICT`, `TESTS`,
   `DOCS`, `QA`) are shared by the scripts and the agents' "What you return" sections.
   Change both or neither.
 - Adding a stack: a `skills/stack-<name>/SKILL.md` with the five sections, the enum entry
-  in the schema, a README row. No agent or script changes.
+  in the schema, a row in `docs/reference/stack-packs.md`. No agent or script changes.
 - Plugin agents ignore `permissionMode`, `hooks` and `mcpServers`. Write limits are prose.
 - Subagents never commit. The lead proposes a commit and waits. The guardrail hooks
   enforce this and the secrets, history and scope rules; a deny reason never contains

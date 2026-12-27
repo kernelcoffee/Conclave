@@ -7,6 +7,7 @@ The case named test_limit_* shows what the gate does not see. Exit 1 when a case
 """
 
 import hashlib
+import re
 import sys
 from pathlib import Path
 
@@ -19,8 +20,30 @@ USAGE = "freeze.sh freeze <file>..."
 FILES = {"tests/a.py": "a = 1\n", "tests/my file.py": "b = 2\n", "src/c.py": "c = 3\n"}
 
 
+# Some `sha256sum` implementations write a name that holds a space in single quotes in the
+# status lines of `--check` (seen on the CI runner); GNU coreutils 9.10 writes it bare.
+# The cases assert the verdict after the name, so the quotes are taken off before the
+# comparison.
+QUOTED_NAME = re.compile(r"^'(.+)': (.*)$")
+
+
+def plain_names(out):
+    return "".join(QUOTED_NAME.sub(r"\1: \2", line) + "\n" for line in out.splitlines())
+
+
 def freeze(root, *args, cwd=None, stdin=""):
-    return fixtures.run(SCRIPT, root.parent, cwd or root, *args, stdin=stdin)
+    rc, out, err = fixtures.run(SCRIPT, root.parent, cwd or root, *args, stdin=stdin)
+    return rc, plain_names(out), err
+
+
+def test_status_lines_read_the_same_quoted_or_bare(tmp):
+    bare = "tests/a.py: OK\ntests/my file.py: FAILED open or read\n"
+    quoted = "tests/a.py: OK\n'tests/my file.py': FAILED open or read\n"
+    record("status lines: a bare name is left as it is", plain_names(bare) == bare, repr(plain_names(bare)))
+    record("status lines: a quoted name reads as a bare one", plain_names(quoted) == bare, repr(plain_names(quoted)))
+    sum_line = "0" * 64 + "  tests/my file.py\n"
+    record("status lines: a sum line is left as it is", plain_names(sum_line) == sum_line, repr(plain_names(sum_line)))
+    record("status lines: no output stays no output", plain_names("") == "", repr(plain_names("")))
 
 
 def sums(*names):

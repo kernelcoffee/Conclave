@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Scope gate for a change: every file changed since a base ref (committed, staged,
-# unstaged or untracked) must lie under one of the allowed prefixes. Prints one
-# `out of scope: <file>` line per violation. Exit 0 when the change stays in scope,
-# 1 when any file is outside it, 2 on misuse.
+# Scope gate for a change: every file that differs from the tip of a base ref (committed,
+# staged, unstaged or untracked) must lie under one of the allowed prefixes. A moved file
+# counts under its old and its new path. Prints one `out of scope: <file>` line per
+# violation, a name git quotes in its quoted form. Exit 0 when the change stays in scope,
+# 1 when any file is outside it, 2 on misuse or when git cannot list the changes.
 #
 #   scope-check.sh <base-ref> <prefix-or-glob>...
 #
@@ -62,7 +63,8 @@ in_scope() {
   return 1
 }
 
-changed=$({ git diff --name-only "$BASE"; git ls-files --others --exclude-standard; } | sort -u)
+changed=$({ git diff --name-only --no-renames "$BASE" -- && git ls-files --others --exclude-standard; } | sort -u) \
+  || { echo "git could not list the changed files" >&2; exit 2; }
 bad=0
 while IFS= read -r f; do
   [[ -n "$f" ]] || continue

@@ -40,6 +40,7 @@ Each rule serves an article of the [constitution](constitution.md), and the
 | A checkout or restore of named files or of a subdirectory | it discards the uncommitted changes there, which `no-destruction` forbids an agent. A deny message that suggests naming a file or a specific path is addressed to the user, not a permission |
 | `git checkout -f`, `git switch --discard-changes`, `git restore --staged --worktree .` | they discard changes across the whole tree |
 | A symbolic link with an ordinary name that leads to a credential file | a path is judged as written and the link is not followed |
+| A removal whose target starts with a shell variable, such as `rm -rf $HOME/Documents` | the variable is not expanded, so the target is read as a path relative to the current directory and passes from inside the project |
 
 ## What a secret is
 

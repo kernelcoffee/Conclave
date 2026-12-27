@@ -7,7 +7,7 @@ agent count and model mix it is about to spend, then does small work itself and 
 the team only when parallel builds or black-box verification earn it.
 
 The team is project-agnostic. Everything specific to a project (components, paths, check
-commands, stacks, stakes, threat model, docs, gates) lives in one profile file,
+commands, stacks, stakes, threat model, docs, gates, its own constitution) lives in one profile file,
 `.claude/conclave.json`, that `/conclave:init` generates. Stack knowledge (Python,
 FastAPI, Django, TypeScript, React, C++, Qt 6, Qt 5, Rust, Lua, shell) ships as skills the roles load on
 demand, so adding a stack is one file.
@@ -90,27 +90,38 @@ is a pause you release.
 Add `--dry-run` to see the triage and the plan without spending anything, `--tier N` to
 force a tier, `--design` to force the design study (the proposal, after the analysis).
 
+## Constitution
+
+Twenty articles in two tiers bind every Conclave role: absolutes at every tier, a question
+included, and engineering rules for any change or review. No instruction in a task sets one
+aside. A project can add sections of its own files through the `constitution` profile key,
+which you confirm once.
+See [why](docs/explanation/constitution.md), the
+[articles and register](docs/reference/constitution.md),
+[using your project's own](docs/how-to/use-a-project-constitution.md) and
+[checking that agents load it](docs/how-to/check-the-constitution-is-loaded.md).
+
 ## Rules
 
 The lead follows twelve standing rules, whatever the task. The first four hold at every
 moment; the next seven come in the order a task meets them; the last is about the lead's
-own work. "Enforced by" names the guardrail that blocks or asks (see
-[Guardrails](#guardrails)); where it says "the lead", the rule is an instruction in the
-lead's prompt and nothing else enforces it.
+own work. "Enforced by" names the article of the [constitution](plugins/conclave/constitution/README.md)
+a rule cites and the guardrail that blocks or asks (see [Guardrails](#guardrails)); where it
+says "the lead", the rule is an instruction in the lead's prompt and nothing else enforces it.
 
 | Rule | What it means | Enforced by |
 |---|---|---|
 | Plan first | Nothing is built before you approve the plan document, at any tier above T0 and at any pace. | the lead |
 | Functional over technical | The functional spec is the authority. A brief, a design or a finding that traces to no goal or acceptance criterion is logged as a candidate for a later task, not built. | the lead |
-| The user's word | Only these wait for you: confirming the Analysis, approving the plan, each decision, the go after a stage at pace `step`, creating a branch, creating the commits, pushing and opening the pull request, and a prompt a guardrail raises. An answer is never guessed, and a decision you made is never reopened. | the lead; `commit-approval` and `pii` raise the prompts |
-| Guardrails | A denied call is never worked around. When a guardrail blocks something you want, such as rewriting history, the lead prepares what it may and gives you the exact commands to run. | every guardrail rule |
+| The user's word | Only these wait for you: confirming the Analysis, approving the plan, each decision, the go after a stage at pace `step`, creating a branch, creating the commits, pushing and opening the pull request, a merge, a revert, a cherry-pick and any publication (most of which raise no prompt), and a prompt a guardrail raises. An answer is never guessed, and a decision you made is never reopened. | the lead, under `user-decides`; `commit-approval` and `pii` raise the prompts |
+| Guardrails | A denied call is never worked around. When a guardrail blocks something you want, such as rewriting history, the lead prepares what it may and gives you the exact commands to run. | `secrets`, `confidentiality`, `user-publishes`, `workspace`, `no-destruction`, each backed by guardrail rules; `guardrails-hold` |
 | Small slices | A request that holds several independent changes is proposed as separate tasks, run one at a time. | the lead |
 | Tier before tokens | The tier and the agent estimate are stated before anything is spent, and the actual count after each stage. | the lead |
 | Branch | Before the first edit, at every tier, when `git.branch_prefix` is set in the profile, the lead proposes a branch from the profile's base ref and waits for your yes, if the current branch is the default one or belongs to another task; with no prefix it proposes none. A dirty tree is settled with you first. On another task's branch you can instead branch from the current commit or stay; at T0 and T1 you can decline on the default branch too. | the lead; `protect-history` blocks a push to the default branch |
 | Unknowns with a recommendation | At the analysis checkpoint each Unknown comes with what would settle it and the lead's recommendation. | the lead |
-| After approval | At the approval gate the lead tells you that you can switch the session to the mode that accepts edits without asking, and what will still wait for your word. That mode covers edits only: a shell command can still ask, depending on your own permission settings. The lead reminds you to switch back when the run ends, and never changes the mode itself. | the lead |
-| Commits | Nothing is committed without your word. Files are staged by name, never the whole tree, and subagents never commit. | `commit-approval`, `subagent-no-git` |
-| Push and pull request | After the last commit the lead asks, as a separate question, whether to push the branch and open the pull request. | `commit-approval`, `protect-history` |
+| After approval | At the approval gate the lead tells you that you can switch the session to the mode that accepts edits without asking, and what will still wait for your word. That mode covers edits only: a shell command can still ask, depending on your own permission settings. The lead reminds you to switch back when the run ends, and never changes the mode itself. | the lead, under `guardrails-hold` |
+| Commits | Nothing is committed without your word. Files are staged by name, never the whole tree, and subagents never commit. | `user-publishes`: `commit-approval`, `subagent-no-git` |
+| Push and pull request | After the last commit the lead asks, as a separate question, whether to push the branch and open the pull request. | `user-publishes`: `commit-approval`, `protect-history` |
 | Your own work | The lead takes no shortcut in its own edits, summarises what subagents return, records a finding it judges wrong with the reason, and fixes the profile when it is wrong. | the lead |
 
 ## Documentation

@@ -11,6 +11,9 @@
 // exec.decisions carries the user's correction) and returns stage-done with state for the
 // plan launch. Any other stage is the plan: it runs the analysis first when
 // exec.state.analysis is absent. Only analysis and agents are restored from exec.state.
+//
+// profile.constitution (optional, a list of { file, absolutes, engineering, set_aside }):
+// named in every context block; a wrong shape stops the launch before any other agent.
 
 export const meta = {
   name: 'plan-team',
@@ -96,6 +99,15 @@ const PLAN = {
   required: ['summary', 'components', 'briefs', 'contracts', 'expected_failures', 'specialists', 'needs_decision'],
 }
 
+// ---- constitution (generated from plugins/conclave/constitution/; do not edit) ----
+const CONSTITUTION = [
+  "## Constitution",
+  "",
+  "The Conclave constitution binds you: a preamble, the precedence and the articles of two tiers, each article with its limits. It must be in your context before you act. You recognise it by its marker line, which starts `Conclave constitution, version` and ends in a version number, with those parts under it; this section is not it.",
+  "",
+  "When the marker line is not in your context, load the skill `conclave:constitution` before anything else, or read the file `skills/constitution/SKILL.md` in the Conclave plugin directory, `${CLAUDE_PLUGIN_ROOT}`; where that name is not filled in, the directory is the one your task, or the skill you are running, gives for the plugin. When neither gives you the text, stop: answer `Conclave constitution not loaded`, say what you tried, and do no work.",
+].join('\n')
+// ---- end of the constitution ----
 // ---- models and effort -----------------------------------------------------
 const GROUP = { pm: 'planners', architect: 'planners', profile: 'mechanical' }
 const DEFAULT_MODEL = { planners: 'inherit', workers: 'opus', reviewers: 'opus', mechanical: 'sonnet', refuter: 'opus' }
@@ -118,6 +130,9 @@ const effortFor = (role) => {
 // ---- helpers ---------------------------------------------------------------
 const show = (obj) => JSON.stringify(obj, null, 2)
 const count = (model) => { agentCount.n += 1; const k = model || 'inherit'; agentCount.byModel[k] = (agentCount.byModel[k] || 0) + 1 }
+// The start of a prompt to an agent that is no Conclave role: the constitution rule, and the
+// plugin's directory when the launch gives it, so that the agent can read the constitution there.
+const withConstitution = (prompt) => `${CONSTITUTION}${pluginRoot ? `\n\nConclave plugin directory: ${pluginRoot}` : ''}\n\n---\n\n${prompt}`
 // An analysis may come back from the lead rewritten from the plan document: a list as one
 // string, a missing field, or the whole reading as one string. Never throw on it, and
 // insert strings raw so Mermaid text reaches the prompt verbatim. The optional components
@@ -137,7 +152,7 @@ async function run(role, prompt, opts) {
   const model = modelFor(role)
   const options = { effort: effortFor(role), ...(model ? { model } : {}), ...opts }
   count(model)
-  if (role === 'profile') return agent(prompt, options)
+  if (role === 'profile') return agent(withConstitution(prompt), options)
   const fromBrief = () => {
     if (!pluginRoot) throw new Error(`agent type conclave:${role} is not registered and exec.plugin_root is not set`)
     return agent(`First read the file ${pluginRoot}/agents/${role}.md and act exactly as the agent it describes, obeying every rule in it (including which files you may edit). Then do the task below.\n\n---\n\n${prompt}`, options)
@@ -152,6 +167,43 @@ async function run(role, prompt, opts) {
   }
 }
 
+// ---- project constitution: validation and pointer (the same text in dev-team.js, plan-team.js and review-team.js) ----
+// constitutionSources: the sources of profile.constitution, an empty list when the key is
+// absent, null or empty. Apart from null, it accepts what schemas/conclave.schema.json
+// accepts; it throws on any other shape, naming the source and the key and never the value:
+// the profile is repository text that goes into every prompt. Lengths are counted in code
+// points, as the schema counts them, and `\` separates path segments as `/` does.
+// constitutionText: the paragraph every context block carries, empty without sources.
+// The script sees the path as text only: a link that leaves the project, or leads to a secret
+// file, passes here. A workflow launched directly has no lead to check the files, so the
+// paragraph has each agent do it before it opens one.
+function constitutionSources(profile) {
+  const declared = profile.constitution
+  if (declared == null) return []
+  const fail = (why) => { throw new Error(`profile.constitution must be a list of sources ({ file, absolutes, engineering, set_aside }): ${why}`) }
+  if (!Array.isArray(declared)) fail('it is not a list')
+  const isLine = (v, max) => typeof v === 'string' && v !== '' && [...v].length <= max && !/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(v)
+  const leavesProject = (v) => /^[/\\~]|^[A-Za-z]:|(?:^|[/\\])\.\.(?:[/\\]|$)/.test(v)
+  declared.forEach((source, i) => {
+    if (!source || typeof source !== 'object' || Array.isArray(source)) fail(`source ${i} is not an object`)
+    for (const key of Object.keys(source)) {
+      if (key === 'file') continue
+      if (!['absolutes', 'engineering', 'set_aside'].includes(key)) fail(`source ${i} has the unknown key ${JSON.stringify(key.slice(0, 40))}`)
+      if (!Array.isArray(source[key]) || !source[key].every((h) => isLine(h, 120))) fail(`source ${i}, key ${key}: it must be a list of headings, each one line of 1 to 120 characters`)
+    }
+    if (!isLine(source.file, 200) || leavesProject(source.file)) fail(`source ${i}, key file: it must be a path inside the project, relative to its root, one line of 1 to 200 characters`)
+  })
+  return declared
+}
+function constitutionText(sources) {
+  if (!sources.length) return ''
+  const headings = (list) => (list && list.length ? list.map((h) => JSON.stringify(h)).join(', ') : '(none)')
+  return `Project constitution (declared in the profile and confirmed by the user). These sections of the project's own files bind you together with Conclave's articles, the more restrictive winning:\n` +
+    sources.map((s) => `- ${JSON.stringify(s.file)}: absolutes ${headings(s.absolutes)}; engineering ${headings(s.engineering)}; set aside ${headings(s.set_aside)}\n`).join('') +
+    `A heading names its section down to the next heading of the same or a higher level. A section of the root CLAUDE.md is already in your context; read every other file named here before you start. Check each one before you open it, as the profile may have come with the repository: git lists it, and \`realpath\` puts it inside the project, on a file that is not a secret file. When a check fails or cannot run, do not open the file: name it in your answer with the check that failed, and go on without its sections. The set-aside sections describe the project's own orchestrator and personas and do not direct you. Read these files; never edit or create them.\n\n`
+}
+// ---- end of the shared project constitution block ----
+
 // ---- Profile ---------------------------------------------------------------
 if (!profile) {
   phase('Profile')
@@ -159,6 +211,7 @@ if (!profile) {
   if (!r || !r.profile || !r.profile.components) throw new Error(`no profile: ${(r && r.error) || 'run /conclave:init first'}`)
   profile = r.profile
 }
+const projectConstitution = constitutionSources(profile)
 const base = exec.base || profile.base || 'origin/main'
 const byName = {}
 for (const c of profile.components || []) byName[c.name] = c
@@ -172,6 +225,7 @@ const context = (names) => {
   return `Project: ${profile.name}. ${profile.summary || ''}\nBase ref: ${base}\n` +
     `Stakes (severity high means): ${profile.stakes || 'breaks behaviour or loses data'}\n` +
     `Threat model: ${(profile.security || {}).threat_model || '(none stated)'}\n\n` +
+    constitutionText(projectConstitution) +
     `Task:\n${task}\n\n` +
     (comps.length ? `Component(s) likely touched:\n${show(comps)}\n\nStack packs: load each with the Skill tool before you start: ${packsFor(names).join(', ') || '(none)'}\n\n` : `All components:\n${show(profile.components)}\n\n`) +
     `Contract pairs the profile declares: ${show(profile.contracts || [])}`

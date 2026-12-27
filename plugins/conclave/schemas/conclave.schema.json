@@ -243,6 +243,38 @@
         }
       }
     },
+    "constitution": {
+      "type": "array",
+      "description": "The sections of the project's own files that bind Conclave's agents, confirmed by the user: which headings are the project's absolutes, which are its engineering rules, and which describe its own orchestrator or personas and are set aside. The user's decision, asked once by /conclave:init or by the lead at the next task. An empty list records that the project has none; absent means the user has not been asked yet.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "file"
+        ],
+        "properties": {
+          "file": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "pattern": "^(?![\\s\\S]*[\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029])(?![/\\\\~])(?![A-Za-z]:)(?![\\s\\S]*(?:^|[/\\\\])\\.\\.(?:[/\\\\]|$))",
+            "description": "Path of the file, relative to the project root, on one line. An absolute path and a `..` segment are rejected."
+          },
+          "absolutes": {
+            "$ref": "#/$defs/headings",
+            "description": "Headings of the sections that are the project's absolutes, without the # marks."
+          },
+          "engineering": {
+            "$ref": "#/$defs/headings",
+            "description": "Headings of the sections that are the project's engineering rules, without the # marks."
+          },
+          "set_aside": {
+            "$ref": "#/$defs/headings",
+            "description": "Headings of the sections that describe the project's own orchestrator and personas, which do not direct Conclave's agents."
+          }
+        }
+      }
+    },
     "devops": {
       "type": "object",
       "additionalProperties": false,
@@ -307,7 +339,7 @@
         "mutation_probes": {
           "type": "boolean",
           "default": false,
-          "description": "The test-auditor sabotages the implementation once per contract test and requires the test to fail; costly on compiled stacks."
+          "description": "The test-auditor sabotages the implementation once per contract test and requires the test to fail; costly on compiled stacks. Leave it off in this version: restoring a sabotaged file can discard uncommitted work."
         }
       }
     },
@@ -390,6 +422,17 @@
           "default": false,
           "description": "Run T3 with a design duel (two dev designs, cross-critique, the architect judges) unless the lead is told otherwise."
         }
+      }
+    }
+  },
+  "$defs": {
+    "headings": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 120,
+        "pattern": "^(?![\\s\\S]*[\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029])"
       }
     }
   }

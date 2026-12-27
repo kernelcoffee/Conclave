@@ -20,8 +20,9 @@
    before the approval, at any pace. A brief, a design or a finding that traces to no goal
    or acceptance criterion is out of scope.
 6. **One list of standing rules.** The `## Rules` section of `agents/lead.md` is the single
-   statement of the rules that always hold (twelve, numbered); the sections below it say
-   how to apply them. The README's `## Rules` table mirrors it, and `tests/check_repo.py`
-   keeps the two in step: the titles and their order, and the phrases each rule must
-   carry. The rule on the user's word lists what waits for the user; a decision there is
-   every question a procedure section puts to the user.
+   statement of the lead's rules that always hold (twelve, numbered); the sections below it
+   say how to apply them. Where an article of the constitution states a rule, the list cites
+   the article and keeps the procedure. The README's `## Rules` table mirrors the list, and
+   `tests/check_repo.py` keeps the two in step: the titles and their order, the phrases each
+   rule must carry and the names it cites. The rule on the user's word lists what waits for
+   the user; a decision there is every question a procedure section puts to the user.

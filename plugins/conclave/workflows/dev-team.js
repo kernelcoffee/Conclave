@@ -22,19 +22,51 @@
 //            the findings left open are judged again in round 1 with the new ones.
 //   finish   black-box tests, docs with audit, QA with one repair round; accepted or
 //            not-ready with the commit plan.
-//   all      every stage in one run.
+//   all      every stage in one run. A relaunch that only brings the user's answers about files
+//            of the project's constitution goes on where the run stopped: the review's probes
+//            and the finish stage, or the finish stage alone. Nothing is built or reviewed again.
 //
 // Every return carries status, stage, next_stage, state, summary and agents. Any phase can
 // stop with status "needs-human" and a decision_request; the lead resumes the same stage
 // with the same state. Only when decision_request.context carries decisions or
 // needs_decision does it set exec.decisions to the user's answers and exec.proceed = true;
 // any other stop is relaunched without exec.proceed. The lead may refresh
-// state.analysis and state.briefs between stages from the plan document.
+// state.analysis and state.briefs between stages from the plan document. After the user's own
+// correction of a frozen test, the lead may also replace state.contract.checksums. The value
+// is the complete output of `freeze.sh freeze` on state.contract.files, one line per file: a
+// file without a line is not checked, and an empty value turns every frozen check off.
+// The frozen checks of a relaunch use the sums the state carries. They run after Build, after
+// Challenge, after each review fix round, after the fixes of bugs the test engineer proved,
+// and in QA. A launch that reaches none of them does not check the tests. One step replaces
+// the sums: when the test engineer repairs tests after the mutation probes, the script takes
+// new sums over every frozen file and the repaired ones, without checking the old sums first.
+// Every later check, QA's included, uses the new ones, so it cannot see an earlier edit.
 //
 // exec.lead_files (optional, a list of paths or globs, read on every launch): files the
 // lead changed itself. Every scope check and QA's scope gate allow them, so they are
 // never sent to a dev as an edit outside the allowed paths. A single string is taken as a
 // list of one; any other value that is not a list of strings stops the launch with an error.
+//
+// profile.constitution (optional, a list of { file, absolutes, engineering, set_aside }):
+// named in every context block; a wrong shape stops the launch before any other agent.
+// No agent is told to fix a file it names: what is found on one, by the review, a scope check,
+// the test engineer or QA, stops the run with one needs_decision item each (a correction from
+// the docs audit goes to docs.gaps). The user changes the file or leaves it, and the relaunch
+// with exec.proceed closes those findings for every later launch. The test engineer and QA
+// never word a defect twice the same: once the user answered for a bug the test engineer proved
+// on a file, its later bugs there are logged and stay in tests.bugs; once the user answered for
+// anything on a file, QA's items there are logged and stay in the QA report. When the finding
+// was the change itself, the later scope checks and QA also accept the file. exec.lead_files
+// then names a file the user changed.
+// Limit: a scope check lists only files outside the paths it allows. An agent's edit to a
+// declared file under a component's paths or tests, or under the docs or devops paths once those
+// roles ran, is not listed, so the run does not stop for it.
+//
+// state.history also keeps what the refuters turned down, one entry per review round
+// (`review r1`, key `refuted`): place, severity, lens, and the texts and reasons cut to
+// KEPT_TEXT characters. When a state is too large for a launch, the lead may hold back any
+// entry of state.history except `amendments-answered`, which carries the user's answers: the
+// script only counts the others, for `summary`.
 
 export const meta = {
   name: 'dev-team',
@@ -74,7 +106,7 @@ const lenses = exec.lenses || ['correctness', 'security', 'stack']
 const votesHigh = exec.refute_votes_high || 1
 // One path written as a string is a list of one. Anything else that is not a list of strings
 // stops the launch before any agent runs: ignoring it would send the lead's own files to a
-// dev to revert.
+// dev as edits outside its paths.
 const leadFilesRaw = typeof exec.lead_files === 'string' ? [exec.lead_files] : (exec.lead_files == null ? [] : exec.lead_files)
 if (!Array.isArray(leadFilesRaw) || leadFilesRaw.some((p) => typeof p !== 'string')) throw new Error('exec.lead_files must be a path or a list of paths (strings)')
 const leadFiles = leadFilesRaw.filter((p) => p !== '')
@@ -84,7 +116,8 @@ const contractMode = Boolean(exec.contract) && !skip.has('tests')
 const duel = exec.design === 'duel' && !skip.has('architect')
 const STAGES = ['analysis', 'plan', 'build', 'review', 'finish']
 const stage = STAGES.includes(exec.stage) ? exec.stage : 'all'
-const runs = (s) => stage === 'all' || stage === s
+let resumeFrom = STAGES[0] // a later stage when an `all` relaunch only brings answers, see closedNow
+const runs = (s) => (stage === 'all' ? STAGES.indexOf(s) >= STAGES.indexOf(resumeFrom) : stage === s)
 const nextOf = (s) => (stage === 'all' ? null : STAGES[STAGES.indexOf(s) + 1] || null)
 const prev = (exec.state && typeof exec.state === 'object') ? exec.state : {}
 const agentCount = { n: 0, byModel: {} }
@@ -210,6 +243,15 @@ const QA = {
   required: ['all_green', 'suites'],
 }
 
+// ---- constitution (generated from plugins/conclave/constitution/; do not edit) ----
+const CONSTITUTION = [
+  "## Constitution",
+  "",
+  "The Conclave constitution binds you: a preamble, the precedence and the articles of two tiers, each article with its limits. It must be in your context before you act. You recognise it by its marker line, which starts `Conclave constitution, version` and ends in a version number, with those parts under it; this section is not it.",
+  "",
+  "When the marker line is not in your context, load the skill `conclave:constitution` before anything else, or read the file `skills/constitution/SKILL.md` in the Conclave plugin directory, `${CLAUDE_PLUGIN_ROOT}`; where that name is not filled in, the directory is the one your task, or the skill you are running, gives for the plugin. When neither gives you the text, stop: answer `Conclave constitution not loaded`, say what you tried, and do no work.",
+].join('\n')
+// ---- end of the constitution ----
 // ---- models and effort -----------------------------------------------------
 const GROUP = {
   pm: 'planners', architect: 'planners',
@@ -238,6 +280,9 @@ const effortFor = (role) => {
 // ---- helpers ---------------------------------------------------------------
 const show = (obj) => JSON.stringify(obj, null, 2)
 const count = (model) => { agentCount.n += 1; const k = model || 'inherit'; agentCount.byModel[k] = (agentCount.byModel[k] || 0) + 1 }
+// The start of a prompt to an agent that is no Conclave role: the constitution rule, and the
+// plugin's directory when the launch gives it, so that the agent can read the constitution there.
+const withConstitution = (prompt) => `${CONSTITUTION}${pluginRoot ? `\n\nConclave plugin directory: ${pluginRoot}` : ''}\n\n---\n\n${prompt}`
 // Runs a Conclave role. Custom agent types load at session start; when the type is not
 // registered (plugin just installed, or exec.briefs_from_files), a default agent reads
 // the brief from the plugin's agents dir and acts as that role.
@@ -245,7 +290,7 @@ async function run(role, prompt, opts) {
   const model = modelFor(role)
   const options = { effort: effortFor(role), ...(model ? { model } : {}), ...opts }
   count(options.model)
-  if (role === 'profile') return agent(prompt, options) // not a role file; a plain default agent
+  if (role === 'profile') return agent(withConstitution(prompt), options) // not a role file; a plain default agent
   const fromBrief = () => {
     if (!pluginRoot) throw new Error(`agent type conclave:${role} is not registered and exec.plugin_root is not set`)
     return agent(`First read the file ${pluginRoot}/agents/${role}.md and act exactly as the agent it describes, obeying every rule in it (including which files you may edit). Then do the task below.\n\n---\n\n${prompt}`, options)
@@ -259,7 +304,7 @@ async function run(role, prompt, opts) {
     return fromBrief()
   }
 }
-const runAdhoc = (spec, prompt, opts) => { const model = modelFor('adhoc'); count(model); return agent(`${spec.brief}\n\n---\n\n${prompt}`, { effort: effortFor('adhoc'), ...(model ? { model } : {}), ...opts }) }
+const runAdhoc = (spec, prompt, opts) => { const model = modelFor('adhoc'); count(model); return agent(withConstitution(`${spec.brief}\n\n---\n\n${prompt}`), { effort: effortFor('adhoc'), ...(model ? { model } : {}), ...opts }) }
 // ---- findings: path reduction and merge (the same text in dev-team.js and review-team.js) ----
 // repoPath: reviewers write a finding's file relative or absolute, and the scripts cannot
 // see the file system, so an absolute path keeps its tail from the `/` before one of the
@@ -284,7 +329,10 @@ const runAdhoc = (spec, prompt, opts) => { const model = modelFor('adhoc'); coun
 // failure_scenario, suggested_fix when given, file when spelled differently }), so the
 // refuter, the fix and the recheck read every copy's scenario and location. Its file is a
 // relative spelling from the group when there is one, otherwise the leading copy's own.
-const globToRe = (g) => new RegExp('^' + g.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*\*\//g, '(.*/)?').replace(/\*\*/g, '.*').replace(/\*/g, '[^/]*').replace(/\?/g, '[^/]') + '$')
+// globToRe reads a glob as bin/scope-check.sh does, in one pass: a second pass would rewrite
+// the `*` and `?` the first one put in for `**`.
+const GLOB_PARTS = { '**/': '(.*/)?', '**': '.*', '*': '[^/]*', '?': '[^/]' }
+const globToRe = (g) => new RegExp('^' + g.replace(/\*\*\/|\*\*|[*?.+^${}()|[\]\\]/g, (part) => GLOB_PARTS[part] || `\\${part}`) + '$')
 const matches = (file, pattern) => pattern.endsWith('/') ? file.startsWith(pattern) : (pattern.includes('*') || pattern.includes('?')) ? globToRe(pattern).test(file) : file === pattern
 const profilePaths = () => [
   ...(profile.components || []).flatMap((c) => [...(c.paths || []), ...(c.tests || [])]),
@@ -339,6 +387,10 @@ const mergeFindings = (items) => {
 const failedRuns = (runs) => (runs || []).filter((r) => r.exit_code !== 0).map((r) => `$ ${r.command}\n(exit ${r.exit_code})\n${r.output_tail}`).join('\n\n')
 const uniq = (list) => [...new Set(list)]
 const shellQuote = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`
+// The same word for the shell, left bare when no character of it means anything there.
+const shellWord = (s) => (/^[\w./:@%+=-]+$/.test(s) ? s : shellQuote(s))
+const KEPT_TEXT = 400
+const cut = (text) => (text.length > KEPT_TEXT ? `${text.slice(0, KEPT_TEXT)} [cut]` : text)
 // An analysis may come back from the lead rewritten from the plan document: a list as one
 // string, a missing field, or the whole reading as one string. Never throw on it, and
 // insert strings raw so Mermaid text reaches the prompt verbatim. The optional components
@@ -354,6 +406,43 @@ const analysisBody = (a) => (a && typeof a === 'object' && !Array.isArray(a))
     (present(a.diagrams) ? `\n\nDiagrams:\n${Array.isArray(a.diagrams) ? a.diagrams.map(diagramText).join('\n\n') : asText(a.diagrams)}` : '')
   : asText(a)
 
+// ---- project constitution: validation and pointer (the same text in dev-team.js, plan-team.js and review-team.js) ----
+// constitutionSources: the sources of profile.constitution, an empty list when the key is
+// absent, null or empty. Apart from null, it accepts what schemas/conclave.schema.json
+// accepts; it throws on any other shape, naming the source and the key and never the value:
+// the profile is repository text that goes into every prompt. Lengths are counted in code
+// points, as the schema counts them, and `\` separates path segments as `/` does.
+// constitutionText: the paragraph every context block carries, empty without sources.
+// The script sees the path as text only: a link that leaves the project, or leads to a secret
+// file, passes here. A workflow launched directly has no lead to check the files, so the
+// paragraph has each agent do it before it opens one.
+function constitutionSources(profile) {
+  const declared = profile.constitution
+  if (declared == null) return []
+  const fail = (why) => { throw new Error(`profile.constitution must be a list of sources ({ file, absolutes, engineering, set_aside }): ${why}`) }
+  if (!Array.isArray(declared)) fail('it is not a list')
+  const isLine = (v, max) => typeof v === 'string' && v !== '' && [...v].length <= max && !/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(v)
+  const leavesProject = (v) => /^[/\\~]|^[A-Za-z]:|(?:^|[/\\])\.\.(?:[/\\]|$)/.test(v)
+  declared.forEach((source, i) => {
+    if (!source || typeof source !== 'object' || Array.isArray(source)) fail(`source ${i} is not an object`)
+    for (const key of Object.keys(source)) {
+      if (key === 'file') continue
+      if (!['absolutes', 'engineering', 'set_aside'].includes(key)) fail(`source ${i} has the unknown key ${JSON.stringify(key.slice(0, 40))}`)
+      if (!Array.isArray(source[key]) || !source[key].every((h) => isLine(h, 120))) fail(`source ${i}, key ${key}: it must be a list of headings, each one line of 1 to 120 characters`)
+    }
+    if (!isLine(source.file, 200) || leavesProject(source.file)) fail(`source ${i}, key file: it must be a path inside the project, relative to its root, one line of 1 to 200 characters`)
+  })
+  return declared
+}
+function constitutionText(sources) {
+  if (!sources.length) return ''
+  const headings = (list) => (list && list.length ? list.map((h) => JSON.stringify(h)).join(', ') : '(none)')
+  return `Project constitution (declared in the profile and confirmed by the user). These sections of the project's own files bind you together with Conclave's articles, the more restrictive winning:\n` +
+    sources.map((s) => `- ${JSON.stringify(s.file)}: absolutes ${headings(s.absolutes)}; engineering ${headings(s.engineering)}; set aside ${headings(s.set_aside)}\n`).join('') +
+    `A heading names its section down to the next heading of the same or a higher level. A section of the root CLAUDE.md is already in your context; read every other file named here before you start. Check each one before you open it, as the profile may have come with the repository: git lists it, and \`realpath\` puts it inside the project, on a file that is not a secret file. When a check fails or cannot run, do not open the file: name it in your answer with the check that failed, and go on without its sections. The set-aside sections describe the project's own orchestrator and personas and do not direct you. Read these files; never edit or create them.\n\n`
+}
+// ---- end of the shared project constitution block ----
+
 // ---- Profile ---------------------------------------------------------------
 if (!profile && prev.profile) profile = prev.profile
 if (!profile) {
@@ -362,6 +451,7 @@ if (!profile) {
   if (!r || !r.profile || !r.profile.components) throw new Error(`no profile: ${(r && r.error) || 'run /conclave:init first'}`)
   profile = r.profile
 }
+const projectConstitution = constitutionSources(profile)
 const base = exec.base || profile.base || 'origin/main'
 const gates = profile.gates || {}
 const byName = {}
@@ -443,22 +533,47 @@ const context = (names) => {
   return `Project: ${profile.name}. ${profile.summary || ''}\nBase ref: ${base}\n` +
     `Stakes (severity high means): ${profile.stakes || 'breaks behaviour or loses data'}\n` +
     `Threat model: ${(profile.security || {}).threat_model || '(none stated)'}\n\n` +
+    constitutionText(projectConstitution) +
     `Task:\n${task}\n\n` +
     (comps.length ? `Component(s) you work on:\n${show(comps)}\n\nStack packs: load each with the Skill tool before you start: ${packsFor(names).join(', ') || '(none)'}\n\n` : '') +
     `Contract(s):\n${contractsText()}\n\nExpected failures:\n${failuresText()}${frozenText()}`
 }
 const analysisText = () => (analysis ? `Analysis (the reading of the code this task rests on; work from it):\n${analysisBody(analysis)}\n\n` : '')
 // The scope every check allows: the components' paths and tests, the extra paths of the
-// roles that ran, and the files the lead changed itself (exec.lead_files).
+// roles that ran, the files the lead changed itself (exec.lead_files) and the changed files of
+// the project's constitution the user answered for. The last two kinds are given in git's
+// quoted form too, because scope-check.sh compares an exact name with what git prints.
 const allowedPaths = (names, extra) => uniq([
   ...names.flatMap((n) => [...((byName[n] || {}).paths || []), ...((byName[n] || {}).tests || [])]),
   ...(extra || []),
-  ...leadFiles,
+  ...[...leadFiles, ...answeredChanges()].flatMap((p) => [p, quoteGit(p)]),
 ])
+
+// ---- file names as git prints them ---------------------------------------------
+// git writes a name outside ASCII, or with a quote or a backslash, between double quotes with
+// its bytes escaped ("docs/r\303\250gles.md"). quoteGit gives that form, unquoteGit reads it;
+// both leave any other name as it is. Bytes that are not UTF-8 stay in the quoted form: no
+// path in the profile or in exec can equal such a name.
+const GIT_ESCAPES = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, '\\': 92 }
+const quoteGit = (name) => {
+  if (!/[^\u0020-\u007e]|["\\]/.test(name)) return name
+  const bytes = (c) => encodeURIComponent(c).replace(/%(..)/g, (_, hex) => `\\${parseInt(hex, 16).toString(8).padStart(3, '0')}`)
+  return `"${name.replace(/["\\]/g, '\\$&').replace(/[^\u0020-\u007e]+/g, bytes)}"`
+}
+const unquoteGit = (name) => {
+  if (!/^".*"$/.test(name)) return name
+  const encoded = name.slice(1, -1).replace(/\\([0-3][0-7]{2}|[abtnvfr"\\])|[^\\]/gu, (char, escape) =>
+    escape === undefined ? encodeURIComponent(char) : `%${(GIT_ESCAPES[escape] || parseInt(escape, 8)).toString(16).padStart(2, '0')}`)
+  try { return decodeURIComponent(encoded) } catch (e) {
+    if (!(e instanceof URIError)) throw e
+    return name
+  }
+}
 
 // ---- verifier: scope and frozen ---------------------------------------------
 const verifyTree = async (names, extra, phaseName, label) => {
-  const cmds = [`${bin}/scope-check.sh ${base} ${allowedPaths(names, extra).map(shellQuote).join(' ')}`]
+  const allowed = allowedPaths(names, extra)
+  const cmds = [`${bin}/scope-check.sh ${base} ${allowed.map(shellQuote).join(' ')}`]
   if (contract.checksums) cmds.push(`${bin}/freeze.sh verify <<'EOF'\n${contract.checksums}\nEOF`)
   const v = await run('verifier',
     `Run these commands from the repository root, in order, and report each verbatim with its exit code. Do not change anything.\n\n${cmds.map((c, i) => `${i + 1}. ${c}`).join('\n')}`,
@@ -466,11 +581,13 @@ const verifyTree = async (names, extra, phaseName, label) => {
   if (!v) return { ok: true, out_of_scope: [], frozen_ok: true }
   const scopeRun = v.runs[0]
   const frozenRun = v.runs[1]
-  const outOfScope = scopeRun && scopeRun.exit_code !== 0 ? (scopeRun.output_tail.match(/out of scope: (.+)/g) || []).map((l) => l.replace('out of scope: ', '').trim()) : []
+  const outOfScope = scopeRun && scopeRun.exit_code !== 0 ? (scopeRun.output_tail.match(/out of scope: (.+)/g) || []).map((l) => l.replace('out of scope: ', '').trim())
+    // The script compares a quoted name as it is printed, so one under an allowed path is listed too.
+    .map((name) => ({ name, file: unquoteGit(name) })).filter(({ name, file }) => name === file || !allowed.some((p) => matches(file, p))).map(({ file }) => file) : []
   const frozenOk = !frozenRun || frozenRun.exit_code === 0
   if (!frozenOk) log(`${label}: a frozen contract test was modified`)
   if (outOfScope.length) log(`${label}: ${outOfScope.length} file(s) outside the allowed paths`)
-  return { ok: v.all_passed, out_of_scope: outOfScope, frozen_ok: frozenOk, runs: v.runs }
+  return { ok: v.all_passed, out_of_scope: outOfScope, scope_clean: Boolean(scopeRun && scopeRun.exit_code === 0), frozen_ok: frozenOk, runs: v.runs }
 }
 
 // ---- dev helpers -----------------------------------------------------------------
@@ -483,9 +600,163 @@ const fixPrompt = (c, items, what) =>
   `${context([c])}\n\nYou are the dev for component "${c}". Your brief:\n${briefs[c]}\n\nYour last report:\n${show(reports[c])}\n\n` +
   `${what}. Fix each one properly (no shortcuts), re-run the component's checks, and report again in the same shape. ` +
   `If one is wrong, say why under rebuttals; never silently skip one.\n\n${show(items)}`
+// ---- findings on the project's constitution ----
+// constitutionFile: the declared file a finding may be on, or null. Reviewers also write absolute
+// paths and the script cannot see the repository root, so an absolute path that ends with a
+// declared file counts as one, the longest such file. It can still be a file of the same name
+// deeper in the tree: /srv/app/CLAUDE.md is the root file of a repository at /srv/app and a
+// component's file in one at /srv. Both go to the user, never to an agent, because a wrong guess
+// would order the forbidden edit. The question then gives the path as it was written.
+const barePath = (p) => p.replace(/^(\.\/)+/, '')
+const declaredFiles = projectConstitution.map((s) => s.file).sort((a, b) => barePath(b).length - barePath(a).length)
+const constitutionFile = (written) => {
+  if (typeof written !== 'string') return null
+  return declaredFiles.find((file) => barePath(written) === barePath(file) || (written.startsWith('/') && written.endsWith(`/${barePath(file)}`))) || null
+}
+// onDeclared: a finding on one of these files, under the declared name, with an absolute path
+// kept in reported_as. An absolute path that the profile's paths read as another file stays the
+// finding's file, so it is neither merged with the declared file nor closed by an answer on it.
+const onDeclared = (f) => {
+  const file = constitutionFile(f.file)
+  if (!f.file.startsWith('/')) return { ...f, file }
+  const reduced = repoPath(f.file)
+  return reduced !== f.file && reduced !== barePath(file) ? f : { ...f, file, reported_as: [f.file] }
+}
+// otherFiles: the files a text of QA names, once the declared ones are blanked out: a word with
+// a line number or an extension, or one under a path of the profile. The scope gate's own name
+// is no file of the project.
+const otherFiles = (text) => text.split(/[\s"'`(),;<>]+/)
+  .map((word) => /^(.*?)(?::(\d).*)?$/.exec(word.replace(/[.:!?]+$/, '')))
+  .map(([, name, line]) => ({ name, line: Boolean(line) }))
+  .filter(({ name, line }) => /[a-z]/i.test(name) && !/(?:^|\/)scope-check\.sh$|^(?:e\.g|i\.e)$/i.test(name) &&
+    (line || /\.[a-z]\w*$/i.test(name) || profilePaths().some((p) => matches(repoPath(name), p))))
+// constitutionFileIn: the declared file a text of QA is about, with the path the text gives it,
+// or null. It is about that file when it names no other one, or when it starts with that file
+// and a line and gives no line of another. Any other text goes to the devs, even when it cites
+// the broken rule first: they are told to leave the declared files alone.
+const constitutionFileIn = (text) => {
+  let rest = String(text).replace(/"(?:[^"\\]|\\.)*"/g, (quoted) => unquoteGit(quoted))
+  const named = []
+  for (const file of declaredFiles) {
+    const name = barePath(file).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const place = `(?<![\\w./-])((?:/(?:[^\\s"'\`]*/)?|(?:\\./)+)?${name})(?![\\w/-]|\\.\\w)`
+    const first = new RegExp(`^\\W*(?:[Oo]ut of scope\\W+)?${place}:\\d`).exec(rest)
+    if (first) named.push({ written: first[1], leads: true })
+    for (const [, written] of rest.matchAll(new RegExp(place, 'g'))) named.push({ written, leads: false })
+    rest = rest.replace(new RegExp(`${place}(?::\\d[\\d:-]*)?`, 'g'), (found) => ' '.repeat(found.length))
+  }
+  if (!named.length) return null
+  const others = otherFiles(rest)
+  const lead = named.find((n) => n.leads)
+  if (others.length && (!lead || others.some((o) => o.line))) return null
+  return (lead || named[0]).written
+}
+// exec.proceed only follows a stop whose decisions the user answered, so it closes the findings
+// on these files that the last launch left open. history carries the answers to later launches.
+const closedNow = exec.proceed ? lastConfirmed.filter((f) => constitutionFile(f.file)) : []
+lastConfirmed = lastConfirmed.filter((f) => !closedNow.includes(f))
+if (closedNow.length) {
+  history.push({ phase: 'amendments-answered', findings: closedNow })
+  log(`${closedNow.length} finding(s) on the project's constitution closed by the user's answer`)
+}
+// An `all` relaunch where these were the only open findings: the code came out of the review
+// clean before the stop, so the run goes on from there. reviewClean says which stage asked: the
+// review clears it when it asks, the tests and QA leave it set.
+if (stage === 'all' && closedNow.length && !lastConfirmed.length && !escalated.length && plan && components.length && components.every((c) => reports[c])) {
+  resumeFrom = reviewClean ? 'finish' : 'review'
+  log(`the build and the review are not run again: the run goes on from the ${resumeFrom === 'review' ? 'end of the review' : 'finish stage'}`)
+}
+const closedByUser = history.filter((h) => h.phase === 'amendments-answered').flatMap((h) => h.findings || [])
+const answeredChanges = () => closedByUser.filter((f) => f.out_of_scope).map((f) => barePath(f.file))
+// A finding is answered when the user answered the same text at the same place. Another text on
+// that line may be another defect, so it is asked, once, with the earlier answer named. The
+// test engineer runs again on every finish launch and rewords its bugs, so after one answer
+// about a bug it proved on a file (lens `bugfix`), its bugs on that file are answered. Two
+// different absolute paths are two files, whatever their name.
+const placeOf = (f) => barePath(repoPath(f.file))
+const samePlace = (a, b) => placeOf(a) === placeOf(b) &&
+  (!a.reported_as || !b.reported_as || a.reported_as.some((p) => b.reported_as.includes(p)))
+const answeredOn = (f) => closedByUser.filter((c) => samePlace(c, f))
+const answeredAt = (f) => answeredOn(f).filter((c) => (c.line || 0) === (f.line || 0))
+const summariesOf = (f) => uniq([f, ...(f.also_reported || [])].map((r) => String(r.summary || '').trim()))
+const hold = (f) => {
+  const answered = answeredAt(f).flatMap(summariesOf)
+  const provenAgain = f.lens === 'bugfix' && answeredOn(f).some((c) => lensesOf(c).includes('bugfix'))
+  if (provenAgain || summariesOf(f).every((s) => answered.includes(s))) log(`already answered by the user, not asked again: ${f.file}${f.line ? `:${f.line}` : ''}: ${f.summary}`)
+  else escalated.push(f)
+}
+// A change to one of these files is a fact the scope check measured: it waits for the user, and
+// no refuter votes on it.
+const holdChange = (file, label) => {
+  if (escalated.some((f) => f.out_of_scope && f.file === file)) return
+  hold({ file, severity: 'medium', summary: `this file differs from ${base}, and no agent may edit it`, failure_scenario: 'The scope check lists the change. It cannot tell whether an agent made it or you did.', lens: label, out_of_scope: true })
+}
+// Holds the declared files a scope check lists and returns the others. A clean check settles a
+// change held before it when the check would still have listed the file, or when the lead named
+// the file in exec.lead_files. It says nothing of a file that a component's paths, or those of
+// a role that ran since, now cover: that change still waits for the user.
+const holdChanges = (v, label) => {
+  if (v.scope_clean) {
+    const within = (f, paths) => paths.some((p) => matches(barePath(f.file), p))
+    const allowed = allowedPaths(components, extraAllowed())
+    const settled = escalated.filter((f) => f.out_of_scope && (within(f, leadFiles) || !within(f, allowed)))
+    if (settled.length) {
+      log(`${label}: found changed before, now unchanged or named by the lead: ${settled.map((f) => f.file).join(', ')}`)
+      escalated.splice(0, escalated.length, ...escalated.filter((f) => !settled.includes(f)))
+    }
+  }
+  for (const f of v.out_of_scope) if (constitutionFile(f)) holdChange(constitutionFile(f), label)
+  return v.out_of_scope.filter((f) => !constitutionFile(f))
+}
+// Returns the items an agent may fix. The others wait in `escalated`, as findings, for the
+// review to judge or for the user.
+const fixable = (items, toFinding = (f) => f) => {
+  for (const item of items) if (constitutionFile(item.file)) hold(onDeclared({ ...toFinding(item), file: item.file }))
+  return items.filter((item) => !constitutionFile(item.file))
+}
+// Stops for the user when findings on these files wait, one decision each. The answer closes
+// every text merged into a finding, so the question names each one.
+const amendmentQuestion = (f) => {
+  const others = summariesOf(f).slice(1)
+  const earlier = uniq((f.line > 0 ? answeredAt(f) : answeredOn(f)).flatMap(summariesOf))
+  const paths = f.reported_as || (f.file.startsWith('/') ? [f.file] : [])
+  return `${f.file}: ${f.summary} (${f.failure_scenario})${f.suggested_fix ? ` Proposed: ${f.suggested_fix}` : ''}` +
+    (paths.length ? ` Reported on ${paths.join(', ')}. If that is not the project's own ${constitutionFile(f.file)} but another file of that name, your answer is about that other file, and no agent changes it.` : '') +
+    (others.length ? ` Also reported there: ${others.join('; ')}.` : '') +
+    (earlier.length ? ` You already answered this ${f.line > 0 ? 'on the same line' : 'about this file'}: ${earlier.join('; ')}.` : '')
+}
+const askAmendments = (phaseName) => {
+  const waiting = escalated.splice(0)
+  if (!waiting.length) return null
+  // A merged finding keeps every path its copies were reported on.
+  const held = mergeFindings(waiting).map((f) => {
+    const copies = waiting.filter((w) => w.file === f.file && (w.line || 0) === (f.line || 0) && summariesOf(w).some((text) => summariesOf(f).includes(text)))
+    const paths = uniq(copies.flatMap((w) => w.reported_as || []))
+    return paths.length ? { ...f, reported_as: paths } : f
+  })
+  lastConfirmed = held
+  if (phaseName === 'Review') reviewClean = false // finish waits for the answer
+  history.push({ phase: 'amendments', findings: held })
+  const later = (f) => (lensesOf(f).includes('bugfix') ? ' Later bugs the test engineer proves on this file stay in the result and are not asked.' : '')
+  return stop(phaseName, 'Findings on files of the project\'s constitution, which no agent edits. Decide for each: change the file yourself, or leave it as it is.', {
+    needs_decision: held.map((f) => ({
+      question: amendmentQuestion(f),
+      options: [
+        { label: 'Change or restore the file yourself', consequence: f.out_of_scope
+          ? 'The task goes on with your text. The later scope checks and QA accept the file, so they do not report another edit to it.'
+          : 'The task goes on with your text. The lead names the file in exec.lead_files from the next launch on, so that the scope check accepts your change.' + later(f) },
+        { label: 'Leave the file as it is', consequence: f.out_of_scope
+          ? 'The task goes on with the file as it is now, the change included. The later scope checks and QA accept the file, so they do not report another edit to it.'
+          : 'The task goes on and your answer closes the finding. A test or a check that fails because of the file stays red, and the task then ends not-ready.' + later(f) },
+      ],
+      recommendation: 'Change or restore the file yourself',
+    })),
+    unresolved_findings: held,
+  })
+}
 const routeFixes = async (items, what, phaseName, labelPrefix) => {
   const byOwner = {}
-  for (const f of items) (byOwner[ownerOf(f.file)] ||= []).push(f)
+  for (const f of fixable(items, (x) => ({ lens: labelPrefix, ...x }))) (byOwner[ownerOf(f.file)] ||= []).push(f)
   await parallel(Object.entries(byOwner).map(([owner, list]) => () => {
     if (owner === 'docs-writer') { docsTouched = true; return run('docs-writer', `${context(components)}\n\nDocs you own: ${show(profile.docs || {})}.\n\n${what}; fix them in the docs.\n\n${show(list)}`, { phase: phaseName, schema: DOCS, label: `${labelPrefix}:docs` }) }
     if (owner === 'devops') { devopsTouched = true; return run('devops', `${context(components)}\n\nDevops block: ${show(profile.devops || {})}.\n\n${what}; fix them.\n\n${show(list)}`, { phase: phaseName, schema: DEV, label: `${labelPrefix}:devops` }) }
@@ -498,9 +769,10 @@ const extraAllowed = () => [...(docsTouched ? ((profile.docs || {}).paths || [])
 // Scope and frozen check after writes; out-of-scope files go back to their owner once.
 const guardTree = async (phaseName, label) => {
   const v = await verifyTree(components, extraAllowed(), phaseName, label)
-  if (!v.frozen_ok) return stop(phaseName, 'A frozen contract test was modified after the freeze. Inspect git diff on the contract test files and decide whether to restore them or to re-freeze.', { contract, runs: v.runs })
-  if (v.out_of_scope.length) {
-    await routeFixes(v.out_of_scope.map((f) => ({ file: f, severity: 'medium', summary: `edited outside the allowed paths: ${f}`, failure_scenario: 'The verifier found this file changed although it is outside the paths your role owns. Revert it unless the brief requires it; if it does, say so under deviations.' })), 'The verifier found files changed outside your allowed paths', phaseName, `${label}-scope`)
+  if (!v.frozen_ok) return stop(phaseName, 'A frozen contract test was modified after the freeze. Inspect git diff on the contract test files and decide: restore them, narrow the task, or, when a frozen test is itself wrong, correct it by hand without Conclave.', { contract, runs: v.runs })
+  const outOfScope = holdChanges(v, `${label}-scope`)
+  if (outOfScope.length) {
+    await routeFixes(outOfScope.map((f) => ({ file: f, severity: 'medium', summary: `edited outside the allowed paths: ${f}`, failure_scenario: 'The verifier found this file changed although it is outside the paths your role owns. If you made this edit, take it back by an edit, never from version control, unless the brief requires it. If you did not make it, leave the file alone. Say under deviations which it was.' })), 'The verifier found files changed outside your allowed paths', phaseName, `${label}-scope`)
   }
   return null
 }
@@ -757,7 +1029,9 @@ if (runs('build')) {
         { phase: 'Challenge', schema: CHALLENGE, label: `challenge:${c} r1` })
       while (result && result.challenges.length && round <= maxRounds) {
         log(`${c}: ${result.challenges.length} challenge(s) in round ${round}`)
-        const answered = await devFix(c, fixPrompt(c, result.challenges, 'Your challenger raised these'), `answer:${c} r${round}`, 'Challenge')
+        const demands = fixable(result.challenges, (ch) => ({ line: ch.line, severity: ch.severity, summary: ch.summary, failure_scenario: ch.why_it_matters, suggested_fix: ch.demand, lens: `${c}-challenge` }))
+        if (!demands.length) break
+        const answered = await devFix(c, fixPrompt(c, demands, 'Your challenger raised these'), `answer:${c} r${round}`, 'Challenge')
         if (!answered) break
         if (round === maxRounds) {
           for (const r of answered.rebuttals || []) escalated.push({ file: 'rebuttal', severity: 'medium', summary: r, failure_scenario: `Dev rebuttal not re-examined by the challenger (rounds exhausted): ${r}`, lens: `${c}-challenge` })
@@ -795,13 +1069,20 @@ if (runs('review')) {
   // A relaunch continues from the findings left open: they are judged again in round 1,
   // without the verdict and recheck of the launch that left them open.
   const VERDICT_KEYS = new Set(['refuted', 'verdict_reason', 'fixed', 'recheck_reason'])
-  const reopened = lastConfirmed.map((f) => Object.fromEntries(Object.entries(f).filter(([k]) => !VERDICT_KEYS.has(k))))
+  const reopen = (f) => Object.fromEntries(Object.entries(f).filter(([k]) => !VERDICT_KEYS.has(k)))
+  const reopened = lastConfirmed.map(reopen)
   if (reopened.length) log(`review: ${reopened.length} finding(s) left open by the last launch are judged again`)
-  reviewClean = false
+  // When the last launch left open only findings the user has now answered, the code already
+  // came out clean, and another round would raise the same text again.
+  reviewClean = !runs('build') && closedNow.length > 0 && !reopened.length && !escalated.length
   lastConfirmed = []
-  let carried = [...escalated, ...reopened]
-  escalated.length = 0
-  for (let round = 1; round <= maxRounds; round++) {
+  // A measured change to a file of the project's constitution is not judged: it stays in
+  // `escalated` for the user.
+  const waiting = [...escalated.map(reopen), ...reopened]
+  const refutedRecord = (f) => ({ file: f.file, line: f.line, severity: f.severity, lens: f.lens, summary: cut(summariesOf(f).join('; ')), verdict_reason: cut(f.verdict_reason) })
+  let carried = waiting.filter((f) => !f.out_of_scope)
+  escalated.splice(0, escalated.length, ...waiting.filter((f) => f.out_of_scope))
+  for (let round = 1; round <= maxRounds && !reviewClean; round++) {
     phase('Review')
     const raw = (await parallel([
       ...lensRoles.map((l) => () =>
@@ -825,8 +1106,10 @@ if (runs('review')) {
       const refuted = verdicts.length ? refutedCount * 2 > verdicts.length || (votes === 1 && refutedCount === 1) : true
       return { ...f, refuted, verdict_reason: verdicts.map((v) => v.reason).join(' | ') || 'refuter failed' }
     }))).filter(Boolean)
-    lastConfirmed = judged.filter((f) => !f.refuted)
-    log(`review round ${round}: ${lastConfirmed.length}/${fresh.length} finding(s) survived refutation`)
+    const confirmed = judged.filter((f) => !f.refuted)
+    if (confirmed.length < judged.length) history.push({ phase: `review r${round}`, refuted: judged.filter((f) => f.refuted).map(refutedRecord) })
+    log(`review round ${round}: ${confirmed.length}/${fresh.length} finding(s) survived refutation`)
+    lastConfirmed = fixable(confirmed)
     if (!lastConfirmed.length) { reviewClean = true; break }
 
     phase('Fix')
@@ -847,7 +1130,11 @@ if (runs('review')) {
       if (!unresolved.length) { reviewClean = true; lastConfirmed = [] } else lastConfirmed = unresolved
     }
   }
-  if (!reviewClean) return stop('Review', 'Review rounds exhausted with confirmed findings still open. Decide: another round, a narrower task, or accept with the findings documented.', { unresolved_findings: lastConfirmed })
+  if (!reviewClean) {
+    lastConfirmed = [...lastConfirmed, ...mergeFindings(escalated.splice(0))]
+    return stop('Review', 'Review rounds exhausted with confirmed findings still open. Decide: another round, a narrower task, or making that change by hand without Conclave.', { unresolved_findings: lastConfirmed })
+  }
+  { const s = askAmendments('Review'); if (s) return s }
 
   // ---- Probes (mutation) -----------------------------------------------------
   if (gates.mutation_probes && !skip.has('tests')) {
@@ -910,6 +1197,9 @@ if (runs('finish')) {
       { const s = await guardTree('Tests', 'verify:tests'); if (s) return s }
     }
   }
+  // Asked whether or not this launch proved a bug: a finding also waits here when the last launch
+  // held it and then stopped on a modified frozen test, before it could ask.
+  { const s = askAmendments('Tests'); if (s) return s }
 
   // ---- Docs ------------------------------------------------------------------
   let docCorrections = []
@@ -928,7 +1218,7 @@ if (runs('finish')) {
         docs = { ...docs, audited: false }
       } else {
         docs = { ...docs, audited: true }
-        docCorrections = audit.corrections
+        docCorrections = audit.corrections.filter((c) => !constitutionFile(c.file))
       }
       if (docCorrections.length) {
         log(`docs audit: ${docCorrections.length} correction(s)`)
@@ -937,6 +1227,8 @@ if (runs('finish')) {
           { phase: 'Docs', schema: DOCS, label: 'docs:fix' })
         if (fixed) docs = { ...fixed, corrections_applied: docCorrections.length, audited: true }
       }
+      const forUser = audit ? audit.corrections.filter((c) => constitutionFile(c.file)) : []
+      if (forUser.length) docs = { ...docs, gaps: [...(docs.gaps || []), ...forUser.map((c) => `For the user, as no agent edits the project's constitution: ${c.file}: "${c.quoted}" → ${c.true_statement} (evidence: ${c.evidence})`)] }
     }
   }
 
@@ -945,21 +1237,56 @@ if (runs('finish')) {
     phase('QA')
     const qaPrompt = () =>
       `Verify this change end to end. Base ref: ${base}. Gates: ${show(gates)}. Plugin bin dir with diff-coverage.sh, shortcut-audit.sh, scope-check.sh and freeze.sh: ${bin}.\n` +
-      `Allowed paths for the scope gate: ${allowedPaths(components, extraAllowed()).join(' ')}.\n` +
+      `Allowed paths for the scope gate: ${allowedPaths(components, extraAllowed()).map(shellWord).join(' ')}.\n` +
       (leadFiles.length ? `Of these, the lead changed ${leadFiles.join(' ')} itself; they are not a dev's edit outside the allowed paths.\n` : '') +
       (contract.checksums ? `Frozen checksums for the frozen gate (feed to freeze.sh verify on stdin):\n${contract.checksums}\n` : '') +
       `\n${context(components)}\n\n${allReports()}`
+    // Holds for the user what a red QA reports on the project's constitution and returns the
+    // rest of code_fixes_needed. QA words its report freely, so the verifier lists the changed
+    // files again. QA's text is never the same twice: a file the user already answered for is
+    // not asked again, and its red gate stays in the report.
+    const holdFromQa = async (label) => {
+      if (!projectConstitution.length) return qa.code_fixes_needed || []
+      holdChanges(await verifyTree(components, extraAllowed(), 'QA', label), label)
+      const own = []
+      for (const text of qa.code_fixes_needed || []) {
+        const written = constitutionFileIn(text)
+        if (!written) { own.push(text); continue }
+        const f = onDeclared({ file: written, severity: 'high', summary: text, failure_scenario: 'QA is red because of it.', lens: 'qa' })
+        if (/out of scope/i.test(text) && f.file === constitutionFile(written)) holdChange(f.file, label)
+        else if (answeredOn(f).length) log(`QA is red on ${f.file}, which the user already answered for; it stays in the QA report: ${text}`)
+        else hold(f)
+      }
+      return own
+    }
     qa = await run('qa', qaPrompt(), { phase: 'QA', schema: QA, label: 'qa' })
     if (qa && !qa.all_green) {
-      const red = qa.suites.filter((s) => !s.passed).map((s) => s.name)
-      log(`QA red (${red.join(', ') || 'gates'}); one repair round`)
+      const red = qa.suites.filter((s) => !s.passed)
+      log(`QA red (${red.map((s) => s.name).join(', ') || 'gates'})`)
+      const own = await holdFromQa('verify:qa')
       const items = [
-        ...(qa.code_fixes_needed || []).map((c) => ({ file: 'see detail', severity: 'high', summary: c, failure_scenario: c })),
+        ...own.map((c) => ({ file: 'see detail', severity: 'high', summary: c, failure_scenario: c })),
         ...(qa.flaky || []).map((t) => ({ file: 'see detail', severity: 'medium', summary: `flaky: ${t}`, failure_scenario: `failed at least once in ${gates.flake_runs || 3} runs` })),
       ]
-      await parallel(components.map((c) => () =>
-        devFix(c, fixPrompt(c, items, `QA is red. Fix what is yours in component "${c}" (application code or a wrong test, never a weakened test); uncovered lines need tests`) + `\n\nQA report:\n${show(qa)}`, `qa-fix:${c}`, 'QA')))
-      qa = await run('qa', qaPrompt(), { phase: 'QA', schema: QA, label: 'qa rerun' })
+      // QA reports uncovered lines, audit hits and failing suites outside code_fixes_needed. The
+      // repair is left out only when the whole report is about files the user decides on: the
+      // text of a gate cannot be told green from red, so any text there is one for the devs.
+      const withheld = escalated.length > 0 || own.length < (qa.code_fixes_needed || []).length
+      const forDevs = items.length > 0 || present(qa.coverage) || present(qa.audit) || red.some((s) => !constitutionFileIn(s.detail || ''))
+      const repair = forDevs || !withheld
+      if (repair) {
+        log('one repair round')
+        const notYours = projectConstitution.length ? `\n\nOnly the user changes these files, whatever the report says of them: ${projectConstitution.map((s) => s.file).join(', ')}. When an item needs a change in one, leave it and say so under deviations.` : ''
+        const report = `\n\nQA report:\n${show(projectConstitution.length ? { ...qa, code_fixes_needed: own } : qa)}${notYours}`
+        await parallel(components.map((c) => () =>
+          devFix(c, fixPrompt(c, items, `QA is red. Fix what is yours in component "${c}" (application code or a wrong test, never a weakened test); uncovered lines need tests`) + report, `qa-fix:${c}`, 'QA')))
+      }
+      { const s = askAmendments('QA'); if (s) return s }
+      if (repair) {
+        qa = await run('qa', qaPrompt(), { phase: 'QA', schema: QA, label: 'qa rerun' })
+        if (qa && !qa.all_green) await holdFromQa('verify:qa rerun')
+        { const s = askAmendments('QA'); if (s) return s }
+      }
     }
   }
 }

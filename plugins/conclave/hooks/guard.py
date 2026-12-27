@@ -1223,6 +1223,129 @@ def tokenize(cmd):
     return cmd.split() if toks is None else toks
 
 
+# The removal check must tell a redirection from a file to remove, and the token list alone
+# cannot: shlex drops the quotes and the spacing, so `rm '>' .` reads like `rm > .` and
+# `rm 2 >f` like `rm 2>f`. The marks below come from the command text, one occurrence at a
+# time. A text that this scan and shlex split differently gets no mark at all, and a word
+# without a mark is judged as a file.
+IO_OPERATORS = {">", ">>", ">|", "<", "<>", ">&", "<&", "&>", "&>>", "<<<"}
+IO_DUPLICATORS = {">&", "<&"}
+# A run of operator characters, or a word with its quotes and escapes, as the shell splits them.
+# A carriage return is a letter here, as it is to the shell; shlex splits on it. The other things
+# that shlex reads otherwise have no match: `$'...'`, `$"..."`, backticks, `$[ ]`, and a `${ }` or a
+# quoted `$( )` that holds more than plain text, where a quote or a `>` changes meaning. Nor has an
+# escaped backslash outside quotes: the body of a heredoc loses one of the two, so `\\>` is a
+# file name there. A line continuation glued to a word is kept by shlex as a part of the name: one
+# glued before the word has no match, and one glued after it is a span of its own, so the scan has
+# one word more than shlex. In each case the two readings differ and nothing is marked.
+# Some of these openings are refused after a backslash too. Outside quotes the backslash has no
+# match, though `\$(` and `\${x}` are still read, because shlex and the scan split them alike.
+# Between double quotes `\$(`, `\${`, `\$[` and a backslash before a backtick are refused, since the
+# shell drops that backslash and shlex keeps it, which matters when the text is a script
+# (`bash -c "..."`); `\$'` and `\$"` there are refused only when the inner script is scanned.
+RAW_WORD = re.compile(
+    r"""
+    [;&|()<>]+
+    | \\\n (?= [ \t\n;&|()<>] | \Z )
+    | (?:
+        [^ \t\n;&|()<>'"\\$`]+
+        | \$ (?!['"{[])
+        | \$\{ [^ \t\n;&|()<>'"\\`{}]* \}
+        | \\ (?!\$['"({[]|[`\\\n]) .
+        | '[^']*'
+        | " (?:
+            [^"\\$`]
+            | \$ (?![({[])
+            | \$\{ [^()'"\\`{}]* \}
+            | \$\( (?: (?!case|<<) [^()'"\\`{}#] | '[^'"\\]*' )* \)
+            | \\ (?!\$[({[]|[`\n]) .
+          )* "
+      )+
+    """,
+    re.S | re.X,
+)
+# The quoted or escaped pieces of such a word; one group holds the text of the piece.
+QUOTED_PIECE = re.compile(r"""\\(.)|'([^']*)'|"((?:[^"\\]|\\.)*)\"""", re.S)
+# One digit: a longer number is an argument to some shells, and to bash when it is too large.
+DESCRIPTOR = re.compile(r"[0-9]")
+DUPLICATED = re.compile(r"[0-9]+|-")
+# Linux passes no longer text to `bash -c`; the limit bounds the time the marks take, because a
+# hook that runs past its timeout blocks nothing.
+MARKED_TEXT_LIMIT = 128 * 1024
+PLAIN_TARGET = re.compile(r"[A-Za-z0-9_./:@%+,=~-]+")
+
+
+class Word(str):
+    """A shell word that carries its role in a redirection: `op` for the operator, `fd` for the
+    descriptor number attached in front of it."""
+
+    redirect: str | None = None
+
+
+def unquoted(raw: str) -> str:
+    """The word that shlex reads from the raw text of one word. A second shlex pass would be
+    exact too, but slow enough on a very large command to run past the hook's timeout."""
+
+    def text(piece: re.Match[str]) -> str:
+        if piece[3] is None:
+            return piece[piece.lastindex]
+        # between double quotes a backslash escapes only a double quote or a backslash
+        return re.sub(r'\\(["\\])', r"\1", piece[3])
+
+    return QUOTED_PIECE.sub(text, raw)
+
+
+def redirect_words(cmd: str) -> tuple[list[str], bool]:
+    """The words of tokenize(cmd), with each redirection operator and its descriptor marked, and
+    whether the text was read for marks. A text without a removal command needs none."""
+    toks = strict_tokens(cmd)
+    if toks is None:
+        return cmd.split(), False
+    if not ("<" in cmd or ">" in cmd) or len(cmd) > MARKED_TEXT_LIMIT or not REMOVAL_NAME.search(cmd):
+        return toks, False
+    spans = list(RAW_WORD.finditer(cmd))
+    if len(spans) != len(toks):
+        return toks, False
+    for span, tok in zip(spans, toks, strict=True):
+        # segments takes a quoted `;` for the end of the command, so the words after it are lost
+        if unquoted(span.group()) != tok or (tok in OPERATORS and span.group() != tok):
+            return toks, False
+    words = list(toks)
+    for i, span in enumerate(spans):
+        # the raw text: a quoted operator is a word, and its text starts with the quote
+        if span.group() not in IO_OPERATORS:
+            continue
+        # The removal check skips a word that starts with a dash as an option. After an operator it
+        # is a file, or `>&-` with an argument glued to it, and neither would be judged.
+        after = toks[i + 1] if i + 1 < len(toks) else ""
+        if after.startswith("-") and not (after == "-" and toks[i] in IO_DUPLICATORS):
+            return toks, False
+        before = spans[i - 1] if i and spans[i - 1].end() == span.start() else None
+        words[i] = Word(toks[i])
+        words[i].redirect = "op"
+        # In `2&>f` the 2 is an argument. A digit glued to an operator before it, as in `>2>f`
+        # (which bash rejects), gets no mark and is judged as a file, the stricter reading.
+        if (
+            before
+            and not span.group().startswith("&")
+            and DESCRIPTOR.fullmatch(before.group())
+            and (before.start() == 0 or cmd[before.start() - 1] in " \t\n")
+        ):
+            words[i - 1] = Word(toks[i - 1])
+            words[i - 1].redirect = "fd"
+    return words, True
+
+
+def plain_targets(toks: list[str]) -> bool:
+    """True when every redirection target in toks is a plain file name. eval joins its words
+    without their quotes, so a target such as 'x >' would read as an operator in the joined text."""
+    return all(
+        PLAIN_TARGET.fullmatch(word)
+        for before, word in zip(toks, toks[1:])
+        if before.strip("<>&|;()") == "" and ("<" in before or ">" in before)
+    )
+
+
 # ---- heredocs ----------------------------------------------------------------------
 # A heredoc body is text only when the shell reads it as text, so the command is scanned
 # the way bash reads it: `<<` counts outside quotes and comments only, and anything the scan
@@ -1593,12 +1716,14 @@ def split_heredocs(cmd):
     return "".join(out), bodies, values, scripts
 
 
-def segments(cmd, depth=0):
-    """Split a shell command line into simple commands; expand sh -c and pipes-into-shell."""
+def segments(cmd, depth=0, marked=False):
+    """Split a shell command line into simple commands; expand sh -c and pipes-into-shell.
+    With marked, the words carry the marks of redirect_words, which only the removal check reads."""
     out = []
     cur = []
     prev_op = ""
-    for tok in tokenize(cmd):
+    words, marked = redirect_words(cmd) if marked else (tokenize(cmd), False)
+    for tok in words:
         if tok in OPERATORS:
             if cur:
                 out.append((prev_op, cur))
@@ -1615,10 +1740,10 @@ def segments(cmd, depth=0):
         if depth < 3 and toks and Path(toks[0]).name in SHELLS | {"eval"}:
             for i, t in enumerate(toks[1:], 1):
                 if t == "-c" and i + 1 < len(toks):
-                    expanded.extend(segments(toks[i + 1], depth + 1))
+                    expanded.extend(segments(toks[i + 1], depth + 1, marked))
                     break
                 if toks[0] == "eval":
-                    expanded.extend(segments(" ".join(toks[1:]), depth + 1))
+                    expanded.extend(segments(" ".join(toks[1:]), depth + 1, marked and plain_targets(toks)))
                     break
     return expanded
 
@@ -2052,6 +2177,7 @@ def scan_add(data, cwd, args):
 
 
 RM_LIKE = {"rm", "shred", "unlink", "rmdir"}
+REMOVAL_NAME = re.compile(rf"\b(?:{'|'.join(sorted(RM_LIKE))})\b")
 GLOBAL_INSTALLS = [
     (
         ("npm",),
@@ -2075,6 +2201,22 @@ GLOBAL_INSTALLS = [
 ]
 
 
+def removal_words(toks: list[str]) -> list[str]:
+    """The arguments of a removal command that can name a file to remove. Left out: a redirection
+    operator, its descriptor number, the descriptor it duplicates and the target /dev/null. Every
+    other redirection target is judged like an argument."""
+    out = []
+    for before, word in zip(toks, toks[1:]):
+        if getattr(word, "redirect", None):
+            continue
+        if getattr(before, "redirect", None) == "op" and (
+            word == "/dev/null" or (before in IO_DUPLICATORS and DUPLICATED.fullmatch(word))
+        ):
+            continue
+        out.append(word)
+    return out
+
+
 def check_destructive(data, op, toks, raw=""):
     if not toks:
         return
@@ -2089,7 +2231,7 @@ def check_destructive(data, op, toks, raw=""):
         recursive = (
             any(f in ("-r", "-R", "--recursive") or re.match(r"^-[a-zA-Z]*[rR]", f) for f in flags) or head == "shred"
         )
-        for t in toks[1:]:
+        for t in removal_words(toks):
             if t.startswith("-"):
                 continue
             p = resolve(t, cwd)
@@ -2311,7 +2453,7 @@ def check_bash(data):
             phits = find_file_pii(target, body, data.get("cwd"))
             if phits:
                 report_pii(data, pii_detail(f"the heredoc text for `{Path(target).name}`", phits))
-    for op, toks in segments(cmd):
+    for op, toks in segments(cmd, marked=True):
         check_outbound(data, op, toks)
         check_git(data, toks)
         check_gh(data, toks)

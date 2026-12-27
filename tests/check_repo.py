@@ -4483,7 +4483,9 @@ REGISTER_FACTS = {
     "destructive-command": ["inline `CONCLAVE_*` assignment", "`sudo` and `doas` are not denied themselves",
                             "starts with a slash, a dot or a digit", "`a/..`", "`0777`",
                             "A checkout or restore of named files", "a checkout or restore that names the whole tree",
-                            "`git checkout -f`", "`git switch --discard-changes main`", "`git restore --staged --worktree .`"],
+                            "`git checkout -f`", "`git switch --discard-changes main`", "`git restore --staged --worktree .`",
+                            # the word is judged as written, so a reader would expect a denial that does not come
+                            "A shell variable in a removal target is not expanded"],
     "no-secret-in-output": ["its own name there does not lift it"],
 }
 # The same for an override, by variable and value.

@@ -303,6 +303,10 @@
           "limit": "A deletion made by a script or by a program other than the shell's removal commands is not seen."
         },
         {
+          "limit": "A shell variable in a removal target is not expanded: the word is judged as it is written, so one that starts with a variable is read as a path relative to the directory the command runs in, and `rm -rf $HOME/Documents` passes from inside the project.",
+          "test": "rm variable target is not expanded"
+        },
+        {
           "limit": "`sudo` and `doas` are not denied themselves: they are taken off and the command behind them is judged as if they were not there, so `sudo ls` passes."
         },
         {

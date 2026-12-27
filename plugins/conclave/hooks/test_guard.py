@@ -23,6 +23,7 @@ GUARD = Path(__file__).resolve().parent / "guard.py"
 REGISTER = GUARD.parent.parent / "constitution" / "register.json"
 THIS_FILE = "plugins/conclave/hooks/test_guard.py"
 sys.path.insert(0, str(GUARD.parent))
+import guard  # noqa: E402
 from guard import SAFE_HOME_USERS  # noqa: E402
 HOME = Path.home()
 FAILS = []
@@ -1596,6 +1597,309 @@ def main():
         ):
             lifted(f"override: CONCLAVE_ALLOW={rule} lifts that rule", payload, rule, "CONCLAVE_ALLOW", rule, err_has=(f"[{rule}] skipped by CONCLAVE_ALLOW",))
         held.unlink()
+
+        # ---- destructive-command: a removal with a redirection
+        # In a command, PROJ, OUT and TMP stand for the project, a directory outside it and outside
+        # temp space, and a temporary directory; the labels keep the short form.
+        places = {"PROJ": str(proj), "OUT": str(other), "TMP": str(tmp)}
+        only_scope = {**env, "CONCLAVE_ALLOW": "stay-in-project"}
+        only_removal = {**env, "CONCLAVE_ALLOW": "destructive-command"}
+        both_rules = {**env, "CONCLAVE_ALLOW": "destructive-command,stay-in-project"}
+
+        def filled(text):
+            return re.sub("PROJ|OUT|TMP", lambda m: places[m.group()], text)
+
+        for cmd in (
+            "rm -f build/out.log 2>/dev/null",
+            "rm -f build/out.log >/dev/null 2>&1",
+            "rmdir empty-dir 2>/dev/null",
+            "unlink build/out.log 2>/dev/null",
+            "shred -u build/out.log 2>/dev/null",
+            "rm -rf TMP/scratch",
+            "rm -rf TMP/scratch 2>/dev/null",
+            "rm -f build/out.log > /dev/null",
+            "rm -f build/out.log >>/dev/null",
+            "rm -f build/out.log &>/dev/null",
+            "rm -f build/out.log >&/dev/null",
+            "rm -f build/out.log < /dev/null",
+            "rm -f build/out.log 2>&1",
+            "rm -f build/out.log >&2",
+            "rm -f build/out.log 2>&-",
+            "timeout 5 rm -f build/out.log 2>/dev/null",
+            "rm -f build/out.log 2>/dev/null && echo done",
+            "rm -f build/out.log 2>/dev/null || true",
+            "rm -f a 2>/dev/null; rm -f b 2>/dev/null",
+            "(rm -f build/out.log 2>/dev/null)",
+            "bash -c 'rm -f build/out.log 2>/dev/null'",
+            # quoted words beside the redirection do not lose its marks
+            "rm -f 'build/a b.log' \"build/c d.log\" build/e\\ f.log 2>/dev/null",
+            # nor do plain expansions and substitutions
+            "rm -f ${D}/a \"${D:-b}/c\" \"$D\" 2>/dev/null",
+            "cd \"$(git rev-parse --show-toplevel)\" && rm -f \"$(basename 'a b')\" 2>/dev/null",
+            "eval 'rm -f build/out.log 2>/dev/null' >/dev/null",
+        ):
+            quiet(f"rm redirect: allowed: {cmd}", sh(filled(cmd), proj), env, values=())
+        # from a directory outside the project, an operator or a descriptor read as a file is denied
+        for cmd in (
+            "rm -f TMP/a 2>&1",
+            "rm -rf TMP/scratch 2>/dev/null",
+            "rm -f TMP/a >/dev/null 2>&1",
+            "rm -f TMP/a >& 2",
+            "rm -f TMP/a 2> /dev/null",
+            "rm -f TMP/a 2>>/dev/null",
+            "rm -f TMP/a 0</dev/null",
+            "rm -f 'TMP/a' 2>/dev/null",
+            # a word read otherwise than shlex reads it costs the whole line its marks
+            "rm -f TMP/a'b c'\"d e\"\\ f 2>/dev/null",
+            'rm -f "TMP/a\\"b" 2>/dev/null',
+            'rm -f "TMP/a\\\\b" 2>/dev/null',
+            'rm -f "TMP/a\\b" 2>/dev/null',
+            "rm -f 'TMP/a\\b' 2>/dev/null",
+            "rm -f \"TMP/a'b\" 'TMP/a\"b' 2>/dev/null",
+            "echo '' \"\"; rm -f TMP/a 2>/dev/null",
+            "echo 'a\nb' \"c\nd\"; rm -f TMP/a 2>/dev/null",
+            "rm -f TMP/a 2>&- TMP/b",
+            "echo a \\\n  b; rm -f TMP/a 2>/dev/null",
+        ):
+            quiet(f"rm redirect: allowed outside the project: {cmd}", sh(filled(cmd), other), env, values=())
+        # each remaining operator is recognised: read as a file, it would be denied from here
+        for cmd in (
+            "rm -f TMP/a >|/dev/null",
+            "rm -f TMP/a &>>/dev/null",
+            "rm -f TMP/a <>/dev/null",
+            "rm -f TMP/a <&-",
+            "rm -f TMP/a 0<&3",
+            "rm -f TMP/a <<<TMP/b",
+            "rm -f TMP/a\t2>/dev/null",
+        ):
+            quiet(f"rm redirect: operator recognised outside the project: {cmd!r}", sh(filled(cmd), other), env, values=())
+
+        # (command, the word the reason names); the deny reason echoes a path, so values=()
+        denied_in_project = (
+            # a real target before the redirection
+            ("rm -rf OUT 2>/dev/null", "OUT"),
+            ("rm -rf / 2>/dev/null", "/"),
+            ("rm -rf ~ >/dev/null 2>&1", "~"),
+            ("rm -rf .git 2>/dev/null", ".git"),
+            ("rm -rf PROJ 2>/dev/null", "PROJ"),
+            # a real target after it
+            ("rm -f a 2>/dev/null OUT", "OUT"),
+            ("rm -rf build 2>/dev/null .git", ".git"),
+            ("rm -rf 2>/dev/null OUT", "OUT"),
+            ("rm -rf >/dev/null 2>&1 ~", "~"),
+            ("rm 2>/dev/null -rf ~", "~"),
+            ("rm -f TMP/a >&2 OUT", "OUT"),
+            # /dev/null as an argument
+            ("rm -f /dev/null", "/dev/null"),
+            ("rm -f a 2>/dev/null /dev/null", "/dev/null"),
+            # every other redirection target
+            ("rm -f a >& OUT/out.log", "OUT/out.log"),
+            ("rm -f a < OUT/in.txt", "OUT/in.txt"),
+            ("rm -f a <> OUT/f", "OUT/f"),
+            ("rm -f a > .git/x", ".git/x"),
+            ("rm -f a > .", "."),
+            ("rm -f a > /dev/zero", "/dev/zero"),
+            ("rm -f a 2>/dev/null/x", "/dev/null/x"),
+            # a quoted or escaped `>` is a file name
+            ("rm -rf '>' .", "."),
+            ('rm -rf ">" .', "."),
+            ("rm -rf \\> .git", ".git"),
+            ("rm -rf '>' /dev/null", "/dev/null"),
+            ("ls > /dev/null; rm -rf '>' .", "."),
+            ("rm -f a 2>/dev/null; rm -rf '>' /dev/null", "/dev/null"),
+            ("bash -c \"rm -rf '>' .\"", "."),
+            ("eval \"rm -rf '>' .\"", "."),
+        )
+        for cmd, target in denied_in_project:
+            payload, named = sh(filled(cmd), proj), (f"`{filled(target)}`",)
+            denied(f"rm redirect: denied: {cmd}", payload, env, ["destructive-command"], has=named, values=())
+            denied(f"rm redirect: stay-in-project does not lift: {cmd}", payload, only_scope, ["destructive-command"], has=named, values=())
+            quiet(f"rm redirect: destructive-command lifts: {cmd}", payload, only_removal, err_has=("[destructive-command] skipped by CONCLAVE_ALLOW",), values=())
+        # the write rule may deny this one too, so its overrides are not pinned
+        denied("rm redirect: denied: rm -rf '>' OUT", sh(filled("rm -rf '>' OUT"), proj), env, ["destructive-command"], has=(f"`{other}`",), values=())
+
+        for cmd, target in (
+            ("rm -f TMP/a 2>&1-", "1-"),
+            ("rm -f TMP/a 2&>/dev/null", "2"),
+            # digits that are not attached to the operator, or quoted
+            ("rm -f 2 >/dev/null", "2"),
+            ("rm -f TMP/a 2 > /dev/null", "2"),
+            ("rm -f '2'>/dev/null", "2"),
+            ("rm -f \\2>/dev/null", "2"),
+            ("ls 2>/dev/null; rm -f 2 >/dev/null", "2"),
+            ("rm -f TMP/a \uff12>/dev/null", "\uff12"),
+            # only one digit is a descriptor in every shell
+            ("rm -rf 10>/dev/null", "10"),
+            ("rm -rf 99999999999999999999>/dev/null", "99999999999999999999"),
+            # a carriage return does not end a word for the shell
+            ("rm -f TMP/a\r2>/dev/null", "2"),
+        ):
+            denied(f"rm redirect: denied outside the project: {cmd!r}", sh(filled(cmd), other), env, ["destructive-command"], has=(f"`{target}`",), values=())
+        # Texts that shlex splits otherwise than the shell does: a word that it shows as an operator,
+        # a descriptor or a target is one of the files to remove, or part of its name.
+        for cmd, target, cwd in (
+            # `>&-` is whole, so what is glued to it is an argument; any other `-` name is a file
+            ("rm -f TMP/a 2>&-OUT", "2", other),
+            ("rm -f TMP/a >&-OUT", ">&", other),
+            ("rm -f TMP/a <&-OUT", "<&", other),
+            ("rm -f TMP/a > -x", ">", other),
+            ("rm -f a >& -OUT > /dev/null", "/dev/null", proj),
+            # a quoted `;` ends the command for the guard, and the shell goes on to the next word
+            ("eval 'rm -f TMP/a' > ';' /dev/null", ">", other),
+            # the shell reads a carriage return as a letter: here it is the target
+            ("rm -f a > \r /dev/null", "/dev/null", proj),
+            ("rm -rf TMP/a >& \r 2", ">&", other),
+            # quoting and expansions that shlex does not know
+            ("rm -rf TMP/$'\\'' '>'TMP/x\\'", ">", other),
+            ("rm -rf ${x:-a > /dev/null }", "/dev/null", proj),
+            ("rm -rf ${x:-\\} > /dev/null }", "/dev/null", proj),
+            ("rm -rf \"$(echo '\"')\"${x:-\\' > /dev/null }", "/dev/null", proj),
+            ("rm -rf `echo \\\\\\\"a > /dev/null \\\\\\\"`", "/dev/null", proj),
+            ("rm -rf $\"OUT\" 2>/dev/null", "/dev/null", proj),
+            # the shell drops one of the two backslashes, and the other escapes the `>`
+            ("bash <<EOF\ntrue; rm -f a \\\\> /dev/null\nEOF", "/dev/null", proj),
+            # a line continuation joins the lines, and shlex makes the line end a part of the name
+            ("rm -rf a \\\nOUT 2>/dev/null", "/dev/null", proj),
+            ("rm -rf .git\\\n 2>/dev/null", "/dev/null", proj),
+            # a script whose text shlex does not give exactly
+            ("bash -c \"rm -rf \\${x:-a > /dev/null }\"", "/dev/null", proj),
+            ("bash -c \"rm -rf \\\"\\$(echo '\\\"')\\\"\\${x:-\\\\' > /dev/null }\"", "/dev/null", proj),
+            ("bash -c 'rm -rf a '$'\\x5c> /dev/null'", "/dev/null", proj),
+            # eval joins its words without their quotes
+            ("eval 'rm -rf a' > 'x >' /dev/null", "/dev/null", proj),
+            ("eval 'rm -rf TMP/a' > 'TMP/x >&' 2", ">", other),
+            ("eval 'rm -rf a' <<<'' /dev/null", "/dev/null", proj),
+        ):
+            denied(f"rm redirect: denied when shlex misreads the text: {cmd!r}", sh(filled(cmd), cwd), env, ["destructive-command"], has=(f"`{filled(target)}`",), values=())
+        # unbalanced quotes: the words are split on spaces and none is marked
+        denied("rm redirect: denied on unbalanced quotes", sh(filled("rm -f TMP/a 2>/dev/null 'x"), other), env, ["destructive-command"], has=("`2>/dev/null`",), values=())
+        denied("rm redirect: denied: a file named 2 in the git directory", sh("rm -f 2 >/dev/null", proj / ".git"), env, ["destructive-command"], has=("`2`",), values=())
+
+        # a target that the removal check and the write rule both judge
+        for cmd, target, cwd in (
+            ("rm -f a > OUT/out.log", "OUT/out.log", proj),
+            ("rm -f a 2> OUT/err.log", "OUT/err.log", proj),
+            ("rm -f TMP/a > out.log", "out.log", other),
+            ("rm -f TMP/a > 1", "1", other),
+            ("rm -f TMP/a &> 1", "1", other),
+            ("rm -f TMP/a >2>/dev/null", "2", other),
+        ):
+            payload, named = sh(filled(cmd), cwd), (f"`{filled(target)}`",)
+            denied(f"rm redirect: denied by the removal check first: {cmd}", payload, env, ["destructive-command"], has=named, values=())
+            denied(f"rm redirect: stay-in-project does not lift: {cmd}", payload, only_scope, ["destructive-command"], has=named, values=())
+            denied(f"rm redirect: the write rule still denies: {cmd}", payload, only_removal, ["stay-in-project"], has=named, values=())
+            quiet(f"rm redirect: both names lift: {cmd}", payload, both_rules, values=())
+
+        # A hook that runs past its timeout blocks nothing, so the marks must not cost a second shlex
+        # pass over the quoted words. The passes are counted: a time limit would depend on the machine.
+        passes, lex = [], guard.strict_tokens
+        guard.strict_tokens = lambda text: passes.append(text) or lex(text)
+        try:
+            words, read = guard.redirect_words("rm 'a b' \"c d\" e\\ f 2>/dev/null")
+        finally:
+            guard.strict_tokens = lex
+        marks = [getattr(word, "redirect", None) for word in words]
+        check(
+            "rm redirect: quoted words are marked in one shlex pass",
+            read and len(passes) == 1 and marks == [None, None, None, None, "fd", "op", None],
+            0,
+            f"passes={len(passes)} marks={marks}",
+        )
+        # nor are they looked for where the removal check has no use for them
+        for label, text, wanted in (
+            ("a removal", "rm a 2>/dev/null", True),
+            ("a text without a removal command", "echo a > f; cat < g", False),
+            ("a text without a redirection", "rm a", False),
+            ("a text over the size limit", f"rm {'a ' * guard.MARKED_TEXT_LIMIT} 2>/dev/null", False),
+        ):
+            words, read = guard.redirect_words(text)
+            marked = any(getattr(word, "redirect", None) for word in words)
+            check(f"rm redirect: read for marks: {label}", read is wanted and marked is wanted, 0, f"read={read} marked={marked}")
+        unread = guard.segments("rm a 2>/dev/null; eval 'rm b 2>/dev/null'")
+        check(
+            "rm redirect: only the removal check asks for marks",
+            not any(getattr(word, "redirect", None) for _, words in unread for word in words),
+            0,
+            f"segments={unread}",
+        )
+
+        # every removal command, not only rm, is judged on the words around its redirections
+        for head in ("rmdir", "unlink", "shred -u"):
+            for form, target, cwd in (
+                ("OUT/x 2>/dev/null", "OUT/x", proj),
+                ("a 2>/dev/null OUT/x", "OUT/x", proj),
+                ("a 2>&1 OUT/x", "OUT/x", proj),
+                ("a > OUT/f", "OUT/f", proj),
+                ("TMP/a 2 >/dev/null", "2", other),
+            ):
+                denied(f"rm redirect: denied for every removal command: {head} {form}", sh(filled(f"{head} {form}"), cwd), env, ["destructive-command"], has=(f"`{filled(target)}`",), values=())
+            quiet(f"rm redirect: allowed outside the project: {head} TMP/a >/dev/null 2>&1", sh(filled(f"{head} TMP/a >/dev/null 2>&1"), other), env, values=())
+
+        # a redirection that is let through hides neither a later command nor an inner one
+        for cmd, target in (
+            ("rm -f a 2>/dev/null\nrm -rf OUT", "OUT"),
+            ("rm -f a 2>/dev/null && rm -rf OUT 2>/dev/null", "OUT"),
+            ("rm -f a 2>/dev/null || rm -rf .git", ".git"),
+            ("rm -f a 2>/dev/null & rm -rf OUT", "OUT"),
+            ("rm -f a 2>/dev/null | rm -rf OUT", "OUT"),
+            ("rm -f a 2>/dev/null >/dev/null OUT", "OUT"),
+            ("rm -f a 2>/dev/null -- OUT", "OUT"),
+            ("(rm -rf OUT 2>/dev/null)", "OUT"),
+            ("x=$(rm -rf OUT 2>/dev/null)", "OUT"),
+            ("timeout 5 rm -rf OUT 2>/dev/null", "OUT"),
+            ("/bin/rm -rf OUT 2>/dev/null", "OUT"),
+            ("sh -c 'rm -f a 2>/dev/null; rm -rf OUT'", "OUT"),
+            ("bash -c 'bash -c \"rm -rf OUT 2>/dev/null\"'", "OUT"),
+            ("bash -c 'rm -f a 2>/dev/null'; rm -rf OUT", "OUT"),
+            # only the exact name is the null device
+            ("rm -f a 2>/dev/nullx", "/dev/nullx"),
+            ("rm -f a 2>//dev/null", "//dev/null"),
+            ("rm -f a 2>/dev/null*", "/dev/null*"),
+        ):
+            denied(f"rm redirect: denied beside a redirection: {cmd!r}", sh(filled(cmd), proj), env, ["destructive-command"], has=(f"`{filled(target)}`",), values=())
+        for cmd, cwd in (
+            ("rm -f a 2>/dev/null\nrm -f b 2>/dev/null", proj),
+            ("bash -c 'bash -c \"rm -f a 2>/dev/null\"'", proj),
+            ("/bin/rm -f a 2>/dev/null", proj),
+            # the quotes around a target do not change which file it is
+            ("rm -f a 2>'/dev/null' >\"/dev/null\"", proj),
+            # no file to remove at all
+            ("rm -f 2>/dev/null", other),
+        ):
+            quiet(f"rm redirect: allowed: {cmd!r}", sh(filled(cmd), cwd), env, values=())
+
+        # the other rules still judge the rest of the line, which the false denial used to hide
+        quiet("rm redirect: allowed from a subagent", sh("rm -f a 2>/dev/null", proj, **sub), env)
+        denied("rm redirect: denied from a subagent", sh(filled("rm -f a 2>/dev/null OUT"), proj, **sub), env, ["destructive-command"], has=(f"`{other}`",), values=())
+        denied("rm redirect: a subagent commit after a removal is denied", sh("rm -f a 2>/dev/null; git commit -m x", proj, **sub), env, ["subagent-no-git"])
+        denied("rm redirect: a forced push after a removal is denied", sh("rm -f a 2>/dev/null; git push --force", proj), env, ["protect-history"])
+        denied("rm redirect: a secret file read after a removal is denied", sh("rm -f a 2>/dev/null; cat .env", proj), env, ["read-secret-file"])
+        denied("rm redirect: a write outside after a removal is denied", sh(filled("rm -f a 2>/dev/null; echo x > OUT/x.txt"), proj), env, ["stay-in-project"], values=())
+        # a token in a removal target or in a redirection target never reaches the reason
+        denied("rm redirect: a token in a removal target is not echoed", sh(f"rm -f /srv/{GHP} 2>/dev/null", proj), env, ["write-secret"], lacks=(GHP,))
+        denied("rm redirect: a token in a redirection target is not echoed", sh(f"rm -f a 2>/srv/{GHP}", proj), env, ["write-secret"], lacks=(GHP,))
+
+        # the marks change no word, so every reader of the words sees what it saw before
+        for text in ("rm -f 'a b' \\> \"c>\" 2>/dev/null >&2 <&- <<<x", "rm a 2>&-x", "rm a > 'x", "ls > f; rm a\r2>g"):
+            words, _ = guard.redirect_words(text)
+            check(f"rm redirect: the words are those of tokenize: {text!r}", words == guard.tokenize(text), 0, f"words={words}")
+        # the size limit itself is read, one character more is not
+        for label, size, wanted in (("at the size limit", guard.MARKED_TEXT_LIMIT, True), ("one character over it", guard.MARKED_TEXT_LIMIT + 1, False)):
+            ending = " 2>/dev/null"
+            _, read = guard.redirect_words("rm " + "a" * (size - len("rm ") - len(ending)) + ending)
+            check(f"rm redirect: read for marks: a text {label}", read is wanted, 0, f"read={read}")
+        # a long line that is read for marks is still judged to its last word, within the hook's 20 seconds
+        rc, out, err = run("pre", sh(filled("rm -f " + "'a b' " * 15000 + "2>/dev/null OUT"), proj), env, timeout=20)
+        check("rm redirect: a long line is judged to its last word in time", rc == 2 and "[destructive-command]" in err and f"`{other}`" in err, rc, out + err)
+
+        # the write rule itself is unchanged
+        quiet("write rule: stderr to the null device", sh("ls nothing 2>/dev/null", proj), env)
+        quiet("write rule: a redirection inside the project", sh("echo x > notes.txt", proj), env)
+        denied("write rule: a redirection outside the project", sh(f"echo x > {other}/x.txt", proj), env, ["stay-in-project"], values=())
+        # known gap, cited by the register: a variable is judged as it is written
+        quiet("rm variable target is not expanded", sh("rm -rf $HOME/Documents", proj), env)
+        # the same gap: denied before only because /dev/null was read as a file to remove
+        quiet("rm variable target with a redirection is not expanded", sh("rm -rf $HOME/Documents 2>/dev/null", proj), env)
 
         check_register(tmp)
 

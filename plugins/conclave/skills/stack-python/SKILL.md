@@ -65,8 +65,9 @@ the component lists.
 - pytest with `asyncio_mode = "auto"` for async tests; fixtures in `conftest.py` for the
   engine (in-memory or temp dir), the client and any patched clock or subprocess.
 - Unit tests live where the project puts them (`tests/unit/test_<module>.py` or
-  `tests/test_<module>.py`); integration tests that start a real process or hit the network
-  are marked (`@pytest.mark.integration` or the project's marker) and skipped in CI.
+  `tests/test_<module>.py`); integration tests that start a real process
+  are marked (`@pytest.mark.integration` or the project's marker) and skipped in CI; no
+  test hits the network.
 - Prove behaviour: assert on the outcome (return value, row written, file created, event
   recorded), not on a mock being called. Parametrize boundaries and rejections.
 - External HTTP: `httpx.MockTransport` or `respx`, never the real network. Subprocesses:

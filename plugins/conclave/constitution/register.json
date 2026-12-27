@@ -1,0 +1,614 @@
+{
+  "checks": [
+    {
+      "check": "read-secret-file",
+      "kind": "hook",
+      "article": "secrets",
+      "inspects": "The path given to a file-reading, searching or file-writing tool, and each word of a shell command, against a list of credential file names and directories. The hook denies the call, names the rule and says which file it was; sample files such as `.env.example` pass.",
+      "does_not_see": [
+        {
+          "limit": "It parses the text of one call, so a command or a text written in a form the parser does not recognise passes: it is a tripwire against mistakes, not a boundary."
+        },
+        {
+          "limit": "In a shell command, a bare file name with no slash and no leading dot is checked only for a few names, so a key file named alone in the current directory passes."
+        },
+        {
+          "limit": "The pattern and the file filter of a search are not read, only the path it searches."
+        },
+        {
+          "limit": "A path is judged as it is written and a symbolic link is not followed, so a link with an ordinary name that leads to a credential file is read or written like any other file."
+        }
+      ],
+      "runs_when": "On every matching tool call of the main session and of every subagent, whether or not a Conclave task runs.",
+      "lifted_by": "`read-secret-file`, `all` or `no-guard` in `CONCLAVE_ALLOW`.",
+      "proof": {
+        "file": "plugins/conclave/hooks/test_guard.py",
+        "tests": [
+          "register: read-secret-file denies by name",
+          "read .env",
+          "bash cat .env",
+          "read .env.example"
+        ]
+      }
+    },
+    {
+      "check": "write-secret",
+      "kind": "hook",
+      "article": "secrets",
+      "inspects": "The text a file tool writes and the whole text of a shell command, for a token with a known prefix or a literal value after a credential key. The hook denies the call and names the kind of value, never the value.",
+      "does_not_see": [
+        {
+          "limit": "It parses the text of one call, so a command or a text written in a form the parser does not recognise passes: it is a tripwire against mistakes, not a boundary."
+        },
+        {
+          "limit": "A value that is written as an expression, or as a plain identifier in source code, is read as code and passes."
+        }
+      ],
+      "runs_when": "On every matching tool call of the main session and of every subagent, whether or not a Conclave task runs.",
+      "lifted_by": "`write-secret`, `all` or `no-guard` in `CONCLAVE_ALLOW`.",
+      "proof": {
+        "file": "plugins/conclave/hooks/test_guard.py",
+        "tests": [
+          "write-secret - quoted literal",
+          "write-secret - known-prefix token in prose",
+          "write-secret - env bare literal"
+        ]
+      }
+    },
+    {
+      "check": "commit-secret",
+      "kind": "hook",
+      "article": "secrets",
+      "inspects": "The files named to `git add` and the lines staged for `git commit`, for a secret file or a secret literal. The hook denies the call and names the file and the kind of value.",
+      "does_not_see": [
+        {
+          "limit": "It parses the text of one call, so a command or a text written in a form the parser does not recognise passes: it is a tripwire against mistakes, not a boundary."
+        },
+        {
+          "limit": "A file of more than a million bytes is not read by `git add`."
+        },
+        {
+          "limit": "Only staged lines are read: `git commit -a` and a commit that names its files also take in unstaged lines, and those pass unread. With `-a` the names of the modified files are still checked."
+        },
+        {
+          "limit": "A commit made by a script or another program is not seen."
+        }
+      ],
+      "runs_when": "On every matching tool call of the main session and of every subagent, whether or not a Conclave task runs.",
+      "lifted_by": "`commit-secret`, `all` or `no-guard` in `CONCLAVE_ALLOW`.",
+      "proof": {
+        "file": "plugins/conclave/hooks/test_guard.py",
+        "tests": [
+          "commit-secret - git add of a quoted literal",
+          "commit-secret - git commit of a staged quoted literal",
+          "git commit staged .env"
+        ]
+      }
+    },
+    {
+      "check": "send-data-out",
+      "kind": "hook",
+      "article": "secrets",
+      "inspects": "The arguments of the shell's transfer and request tools and the address of a web fetch: request bodies, uploads and copies to a host outside the allowed ones, and a literal credential sent to any host. What is sent does not matter: project files and plain text are stopped like the rest, so the rule also stops part of what `confidentiality` and `licences` forbid, and lifting it lifts that too. Localhost and private ranges are allowed. The hook denies the call.",
+      "does_not_see": [
+        {
+          "limit": "It parses the text of one call, so a command or a text written in a form the parser does not recognise passes: it is a tripwire against mistakes, not a boundary."
+        },
+        {
+          "limit": "A request made from a script or through a tool the hooks do not match is not seen."
+        },
+        {
+          "limit": "A download that carries no literal credential is not judged, whatever its host.",
+          "test": "curl get docs"
+        }
+      ],
+      "runs_when": "On every matching tool call of the main session and of every subagent, whether or not a Conclave task runs.",
+      "lifted_by": "`send-data-out`, `all` or `no-guard` in `CONCLAVE_ALLOW`; `CONCLAVE_ALLOWED_HOSTS` adds hosts data may be sent to, and does not admit a literal credential.",
+      "proof": {
+        "file": "plugins/conclave/hooks/test_guard.py",
+        "tests": [
+          "pii: send-data-out beats the pii ask",
+          "curl post external",
+          "scp out",
+          "curl post localhost"
+        ]
+      }
+    },
+    {
+      "check": "no-secret-in-output",
+      "kind": "hook",
+      "article": "secrets",
+      "inspects": "The final message of the main session and of each subagent, for the same values `write-secret` looks for. The hook refuses the message once and asks its author to write it again without the value.",
+      "does_not_see": [
+        {
+          "limit": "It parses the text of one call, so a command or a text written in a form the parser does not recognise passes: it is a tripwire against mistakes, not a boundary."
+        },
+        {
+          "limit": "It refuses once: the message that follows a refusal passes unread.",
+          "test": "no-secret-in-output - loop guard with a literal"
+        },
+        {
+          "limit": "Only the final message is read, not what was said before it."
+        }
+      ],
+      "runs_when": "When the main session or a subagent ends with a final message, whether or not a Conclave task runs.",
+      "lifted_by": "`all` or `no-guard` in `CONCLAVE_ALLOW`; its own name there does not lift it.",
+      "proof": {
+        "file": "plugins/conclave/hooks/test_guard.py",
+        "tests": [
+          "no-secret-in-output - a quoted literal is refused without the value",
+          "no-secret-in-output - code expressions are not refused",
+          "override: CONCLAVE_ALLOW=no-secret-in-output still refuses a final message"
+        ]
+      }
+    },
+    {
+      "check": "pii",
+      "kind": "hook",
+      "article": "confidentiality",
+      "inspects": "The text of written files, of heredocs, of staged changes, of commit and publishing messages and of data sent out, for email addresses, phone numbers, home directory paths, card, bank account and national id numbers, and the local git identity. From the main session the hook asks the user; from a subagent it denies the call. It names the kind and the place, never the value.",
+      "does_not_see": [
+        {
+          "limit": "It parses the text of one call, so a command or a text written in a form the parser does not recognise passes: it is a tripwire against mistakes, not a boundary."
+        },
+        {
+          "limit": "The name of a person or an organisation is not recognised, unless it is the local git identity."
+        },
+        {
+          "limit": "Licence and author files are public on purpose and are not read.",
+          "test": "pii: exempt LICENSE file"
+        },
+        {
+          "limit": "In the contact fields of a package manifest, an email address or the local git name or email passes; any other kind is still reported there.",
+          "test": "pii: subagent plugin.json author"
+        },
+        {
+          "limit": "Of a commit, only staged lines are read: `git commit -a` and a commit that names its files also take in unstaged lines, and those pass unread."
+        }
+      ],
+      "runs_when": "On every matching tool call of the main session and of every subagent, whether or not a Conclave task runs.",
+      "lifted_by": "`pii`, `all` or `no-guard` in `CONCLAVE_ALLOW`; `CONCLAVE_PII_ALLOW` lists email addresses, phone numbers, home directories and local git identities it accepts, and does not lift payment card, bank account or national id numbers. A home directory is listed in its Linux form whatever form the text uses, and the session user's own in both forms when it has another.",
+      "proof": {
+        "file": "plugins/conclave/hooks/test_guard.py",
+        "tests": [
+          "write email",
+          "write home path",
+          "pii: subagent write is denied",
+          "pii: subagent Cargo.toml phone in authors is denied",
+          "pii: placeholders"
+        ]
+      }
+    },
+    {
+      "check": "commit-approval",
+      "kind": "hook",
+      "article": "user-publishes",
+      "inspects": "The `git commit`, `git push` and `git tag` commands, and a fixed list of commands of the hosting service's command line, from the main session: creating, editing, merging, reviewing or commenting on a pull request; creating, editing or commenting on an issue; creating or editing a release; creating a gist or a repository. The hook denies nothing: it raises a permission prompt, and the user's answer to it is the approval.",
+      "does_not_see": [
+        {
+          "limit": "It parses the text of one call, so a command or a text written in a form the parser does not recognise passes: it is a tripwire against mistakes, not a boundary."
+        },
+        {
+          "limit": "Of git, only those three subcommands are matched. `git merge`, `git revert`, `git cherry-pick`, `git am`, `git pull` and `git rebase` can make commits too, and raise no prompt."
+        },
+        {
+          "limit": "A command of the hosting service that is not on that list, such as `gh release upload`, `gh release delete`, `gh pr close` or `gh repo delete`, raises no prompt. Nor does a listed one written with an option before its subcommand, such as `gh -R <repository> pr create`."
+        },
+        {
+          "limit": "Publishing a package or a container image, with a package manager or a container tool, raises no prompt."
+        },
+        {
+          "limit": "A call from a subagent raises no prompt; `subagent-no-git` is what stops it."
+        },
+        {
+          "limit": "A publishing request made through the raw request command of the hosting service's command line raises no prompt in the main session."
+        }
+      ],
+      "runs_when": "On every matching tool call of the main session and of every subagent, whether or not a Conclave task runs.",
+      "lifted_by": "`commit-approval`, `all` or `no-guard` in `CONCLAVE_ALLOW`.",
+      "proof": {
+        "file": "plugins/conclave/hooks/test_guard.py",
+        "tests": [
+          "commit-approval: agent_type without agent_id commits with an ask",
+          "commit-approval: agent_type without agent_id opens a PR with an ask"
+        ]
+      }
+    },
+    {
+      "check": "subagent-no-git",
+      "kind": "hook",
+      "article": "user-publishes",
+      "inspects": "The `git commit`, `git push` and `git tag` commands, the raw request command of the hosting service's command line and a fixed list of its other commands, when the call comes from a subagent: creating, editing, merging, reviewing or commenting on a pull request; creating, editing or commenting on an issue; creating or editing a release; creating a gist or a repository. The hook denies the call.",
+      "does_not_see": [
+        {
+          "limit": "It parses the text of one call, so a command or a text written in a form the parser does not recognise passes: it is a tripwire against mistakes, not a boundary."
+        },
+        {
+          "limit": "Of git, only those three subcommands are matched. `git merge`, `git revert`, `git cherry-pick`, `git am`, `git pull` and `git rebase` can make commits too, and are not denied by this rule."
+        },
+        {
+          "limit": "A command of the hosting service that is not on that list, such as `gh release upload`, `gh release delete`, `gh pr close` or `gh repo delete`, is not denied. Nor is a listed one written with an option before its subcommand, such as `gh -R <repository> pr create`."
+        },
+        {
+          "limit": "Publishing a package or a container image, with a package manager or a container tool, is not denied."
+        },
+        {
+          "limit": "A commit made by a script the subagent runs is not seen; test fixtures that build a throwaway repository rely on it."
+        }
+      ],
+      "runs_when": "On every matching tool call of the main session and of every subagent, whether or not a Conclave task runs.",
+      "lifted_by": "`subagent-no-git`, `all` or `no-guard` in `CONCLAVE_ALLOW`.",
+      "proof": {
+        "file": "plugins/conclave/hooks/test_guard.py",
+        "tests": [
+          "register: subagent-no-git denies by name",
+          "git commit from subagent",
+          "git push from subagent",
+          "git -C commit from subagent",
+          "git status from subagent"
+        ]
+      }
+    },
+    {
+      "check": "protect-history",
+      "kind": "hook",
+      "article": "no-destruction",
+      "inspects": "Git commands that rewrite or drop commits: a push that names the default branch, or that names no branch while on it, a forced, mirrored, pruning or deleting push, `reset --hard`, an amend, a rebase or another rewrite of the branch when its last commit is already on the remote, a forced branch deletion or move, and the removal of refs, reflog entries or unreachable commits. The hook denies the call.",
+      "does_not_see": [
+        {
+          "limit": "It parses the text of one call, so a command or a text written in a form the parser does not recognise passes: it is a tripwire against mistakes, not a boundary."
+        },
+        {
+          "limit": "A push from the default branch that calls it `HEAD` or `@`, as `git push origin HEAD` does, is not recognised as a push to the default branch: in the main session it raises only the `commit-approval` prompt, and nothing at all once that rule is lifted."
+        },
+        {
+          "limit": "Whether a commit is on the remote is judged from the branch's upstream as the local repository last saw it: on a branch without an upstream, every commit counts as not pushed."
+        },
+        {
+          "limit": "Only the last commit of the branch is compared with the remote: with one local commit on top, a rebase, `filter-branch`, `filter-repo` or `replace` that rewrites pushed commits passes. The forced push that would publish the result is still denied."
+        },
+        {
+          "limit": "The message that denies a hard reset suggests a stash or a specific path. Either would still discard or set aside uncommitted work, which `no-destruction` does not allow an agent: the suggestion is addressed to the user."
+        }
+      ],
+      "runs_when": "On every matching tool call of the main session and of every subagent, whether or not a Conclave task runs.",
+      "lifted_by": "`protect-history`, `all` or `no-guard` in `CONCLAVE_ALLOW`.",
+      "proof": {
+        "file": "plugins/conclave/hooks/test_guard.py",
+        "tests": [
+          "register: protect-history denies by name",
+          "git push origin main",
+          "git push force",
+          "git reset hard",
+          "git amend unpushed"
+        ]
+      }
+    },
+    {
+      "check": "destructive-command",
+      "kind": "hook",
+      "article": "no-destruction",
+      "inspects": "Shell commands and file writes that reach past the project or cannot be undone: a deletion of the project, its git directory or anything outside it, `git clean -f`, `git stash drop` and `clear`, a checkout or restore that names the whole tree (`.`, `./`, `:/` or `*`), `su`, global installs, the global git configuration, a recursive change of permissions or owner on the project root, the home directory or a path outside the project (for the paths it judges, see the limits), mode `777` written that way, raw devices, text piped into a shell, and writes to system directories or to protected configuration in the home directory. It also denies an inline `CONCLAVE_*` assignment written in front of a command. The hook denies the call.",
+      "does_not_see": [
+        {
+          "limit": "It parses the text of one call, so a command or a text written in a form the parser does not recognise passes: it is a tripwire against mistakes, not a boundary."
+        },
+        {
+          "limit": "An override set with `export` or `declare -x` is not denied. It changes nothing for the running session, whose hooks read the environment the session was started with, but the attempt goes unseen."
+        },
+        {
+          "limit": "A write to the harness's own settings files is not denied, from a subagent either, although a setting there can carry an override into a later session."
+        },
+        {
+          "limit": "A deletion made by a script or by a program other than the shell's removal commands is not seen."
+        },
+        {
+          "limit": "`sudo` and `doas` are not denied themselves: they are taken off and the command behind them is judged as if they were not there, so `sudo ls` passes."
+        },
+        {
+          "limit": "A checkout or restore of named files or of a subdirectory is not denied, although it discards the uncommitted changes there: `git checkout -- src/app.py` passes.",
+          "test": "git checkout file"
+        },
+        {
+          "limit": "A checkout, switch or restore that discards the changes of the whole tree without naming it, or that names it beside `--staged`, is not denied: `git checkout -f`, `git switch --discard-changes main` and `git restore --staged --worktree .` pass."
+        },
+        {
+          "limit": "The recursive change of permissions or owner does not judge a path that starts with a slash, a dot or a digit, directly or after nothing but the letters u, g, o and a, because it reads such a word as a mode: the project root written `.` passes, and so do `a/..`, `go/..` and an absolute path outside the project."
+        },
+        {
+          "limit": "Mode 777 written another way, such as `0777` or `a+rwx`, passes."
+        },
+        {
+          "limit": "The message that denies a checkout or a restore of the whole tree suggests naming the file. A checkout of a named file passes and still discards the uncommitted work in it, which `no-destruction` does not allow an agent: an agent takes back its own edit by another edit."
+        }
+      ],
+      "runs_when": "On every matching tool call of the main session and of every subagent, whether or not a Conclave task runs.",
+      "lifted_by": "`destructive-command`, `all` or `no-guard` in `CONCLAVE_ALLOW`.",
+      "proof": {
+        "file": "plugins/conclave/hooks/test_guard.py",
+        "tests": [
+          "pii: destructive-command beats the heredoc pii ask",
+          "rm -rf outside",
+          "git clean -fd",
+          "git stash drop",
+          "npm -g",
+          "chmod 777",
+          "inline CONCLAVE_ALLOW",
+          "override: an inline CONCLAVE_ assignment is denied"
+        ]
+      }
+    },
+    {
+      "check": "stay-in-project",
+      "kind": "hook",
+      "article": "workspace",
+      "inspects": "The path a file tool writes to, and the targets of redirections and of the shell's copying, moving and creating commands. The hook denies a target outside the project directory; temporary directories, the session's scratchpad and the harness's own state directory are allowed.",
+      "does_not_see": [
+        {
+          "limit": "It parses the text of one call, so a command or a text written in a form the parser does not recognise passes: it is a tripwire against mistakes, not a boundary."
+        },
+        {
+          "limit": "A write made by a script or by any other program is not seen."
+        },
+        {
+          "limit": "A read outside the project is not judged.",
+          "test": "bash read outside ok"
+        }
+      ],
+      "runs_when": "On every matching tool call of the main session and of every subagent, whether or not a Conclave task runs.",
+      "lifted_by": "`stay-in-project`, `all` or `no-guard` in `CONCLAVE_ALLOW`.",
+      "proof": {
+        "file": "plugins/conclave/hooks/test_guard.py",
+        "tests": [
+          "pii: stay-in-project beats the pii ask",
+          "bash redirect outside",
+          "bash cp outside",
+          "bash redirect inside"
+        ]
+      }
+    },
+    {
+      "check": "scope-check.sh",
+      "kind": "gate",
+      "article": "stay-in-scope",
+      "inspects": "The names of the files that differ between the working tree and the base ref, both names of a moved file included, plus the untracked files git does not ignore, each compared with the allowed paths it is given. The verifier runs it at the points `runs_when` lists and QA runs it again. No run of the verifier follows directly on the contract tests, the fixes of the cross-check, the repair of a test after the mutation probes, the tests of a test engineer who proves no bug, or the documentation: an edit made there outside the allowed paths is seen by the next of those runs or by QA, and by nothing when none comes. The workflow script acts on the `out of scope:` lines among the last 40 lines of output in the verifier's report, not on the exit code itself: a run that fails with exit code 2 and prints no such line counts as a pass there, and so does a verifier that returns nothing. A file found is sent back once to its owner, and the run goes on. A file an agent edited outside its paths is taken back by an edit, never from version control, unless the brief requires the edit; a file the agent did not edit is left alone; either way the agent reports it under `deviations`. A file that `profile.constitution` names is sent to no agent: when the check lists it, the run stops and the user decides what happens to it, unless a later check comes back clean that would still have listed the file, or that ran with the file named in `exec.lead_files`.",
+      "does_not_see": [
+        {
+          "limit": "A change to a file git ignores is not seen.",
+          "test": "test_limit_ignored_file_not_seen"
+        },
+        {
+          "limit": "A path git quotes, such as a name outside ASCII, is reported under its quoted name even when it is in scope. The workflow script reads the name back and sends no agent after a file that is in scope.",
+          "test": "test_limit_quoted_path_reported"
+        },
+        {
+          "limit": "The comparison is with the tip of the base ref, not with the branch point, so a file changed only on the base is reported.",
+          "test": "test_limit_base_tip_not_branch_point"
+        },
+        {
+          "limit": "A change under an allowed path is never reported, whoever made it. That holds for a file `profile.constitution` names too: when it lies under the paths of a component, or of the documentation or devops once that role ran, the run does not stop for it, and only the sum the lead logs and compares shows the edit.",
+          "test": "test_in_scope_each_argument_form"
+        }
+      ],
+      "runs_when": "At T2 and T3: after the build, the challenge, each fix round and the bug fixes that follow the test engineer, and once more in QA; when the profile declares a constitution, the verifier also runs it after each QA run that is red. Not at T0 or T1, nor when `exec.skip` drops the phase that calls it.",
+      "lifted_by": "`exec.lead_files` for the files the lead changed itself, the documentation and devops paths once those roles ran, and each file `profile.constitution` names once the user answered a stop about a change to it: later edits to that file are not reported, an agent's included. Never `CONCLAVE_ALLOW`.",
+      "proof": {
+        "file": "tests/test_gate_scope_check.py",
+        "tests": [
+          "test_in_scope_each_argument_form",
+          "test_out_of_scope_lines",
+          "test_misuse",
+          "test_rename_out_of_unowned_path_flagged",
+          "test_git_failure_is_not_a_pass"
+        ]
+      }
+    },
+    {
+      "check": "freeze.sh",
+      "kind": "gate",
+      "article": "tests-are-evidence",
+      "inspects": "The sha256 sum of each contract test, recorded once the test auditor accepted it, against the file as it is now. The sums are recorded a second time, without the user, when the mutation probes show a contract test to be too weak: the test engineer strengthens it, the auditor accepts the repair after the same sabotage, and the workflow script takes new sums of every contract test as it then stands. Nothing compares those with the first ones, so another edit to a contract test made during that repair goes unseen. The verifier runs it at the points `runs_when` lists, and a frozen file it finds changed or missing there stops the run and goes to the user: an edit an agent made is restored, never frozen, and after the user's own correction of a frozen test the lead has new sums taken before the relaunch. Any exit code but 0 counts as a changed file there, so a check that could not run stops the run with the same question, and the output it returns tells the two apart; a verifier that returns nothing counts as a pass. QA runs it once more at the end, where a changed or missing file is a finding: it gets the one repair round of QA and does not stop the run for the user.",
+      "does_not_see": [
+        {
+          "limit": "A file that is not in the recorded sums is not seen, so a new test beside the frozen ones passes.",
+          "test": "test_limit_unlisted_file_not_seen"
+        }
+      ],
+      "runs_when": "Only in contract mode (`exec.contract`, with the tests not skipped): after the build, the challenge, each fix round and the bug fixes that follow the test engineer, and once more in QA. Not when `exec.skip` drops the phase that calls it. When the profile declares a constitution, the verifier also runs it after each QA run that is red, and there a changed file is only written to the log of the run.",
+      "lifted_by": "Leaving contract mode off. Never `CONCLAVE_ALLOW`.",
+      "proof": {
+        "file": "tests/test_gate_freeze.py",
+        "tests": [
+          "test_freeze_prints_sums_relative_to_root",
+          "test_verify_identical",
+          "test_verify_changed_or_missing",
+          "test_misuse"
+        ]
+      }
+    },
+    {
+      "check": "shortcut-audit.sh",
+      "kind": "gate",
+      "article": "no-shortcuts",
+      "inspects": "The lines added under the components' paths and tests, for suppressions, skipped or focused tests, swallowed errors, debt markers and sleeps; the assertions removed from the tests; and the number of tests now and at the base. Tests are counted only in files with an extension the script lists (`.py`, `.js`, `.mjs`, `.cjs`, `.jsx`, `.ts`, `.mts`, `.cts`, `.tsx`, `.cpp`, `.cc`, `.cxx`, `.h`, `.hpp`, `.rs`, `.lua`, `.bats`, `.sh`). QA runs it and judges each hit: one with a reason beside it that holds up is listed under `waived`, any other is a finding. Exit code 1 means there is a hit, not a verdict. It does not look for commented-out code.",
+      "does_not_see": [
+        {
+          "limit": "Commented-out code is not reported; the reviewers look for it.",
+          "test": "test_limit_commented_out_code_not_reported"
+        },
+        {
+          "limit": "Lock files, images, archives and compiled files are not read for markers or removed assertions, whether git tracks them or not; the text formats among them, such as `.svg` and `.qrc`, are left out too.",
+          "test": "test_limit_generated_and_binary_files_not_read"
+        },
+        {
+          "limit": "An untracked symbolic link is not followed: what it points to is read only if that file is itself part of the change.",
+          "test": "test_untracked_link_not_followed"
+        },
+        {
+          "limit": "The files of an untracked repository nested under the audited paths are not read, and nothing says so.",
+          "test": "test_untracked_nested_repository_skipped"
+        },
+        {
+          "limit": "A test deleted from a file whose extension the script does not list, such as `.vue`, does not lower the count.",
+          "test": "test_limit_test_in_unlisted_extension_not_counted"
+        },
+        {
+          "limit": "A glob among the tests paths also covers what lies under a directory it names, so a test added in such a directory hides one deleted beside it.",
+          "test": "test_limit_glob_covers_a_directory_it_names"
+        },
+        {
+          "limit": "A glob given without quotes is expanded by the shell to the files that still exist, so the removal of a whole test file goes unseen.",
+          "test": "test_limit_glob_expanded_by_the_shell"
+        },
+        {
+          "limit": "A test deleted while another is added leaves the count unchanged.",
+          "test": "test_limit_swapped_test_keeps_count"
+        },
+        {
+          "limit": "The comparison is with the tip of the base ref, not with the branch point.",
+          "test": "test_limit_base_tip_not_branch_point"
+        }
+      ],
+      "runs_when": "In QA, only when `gates.shortcut_audit` is on.",
+      "lifted_by": "Turning `gates.shortcut_audit` off, or dropping QA with `exec.skip`. Never `CONCLAVE_ALLOW`.",
+      "proof": {
+        "file": "tests/test_gate_shortcut_audit.py",
+        "tests": [
+          "test_clean_change_prints_none",
+          "test_marker_families",
+          "test_assertion_removed",
+          "test_count_decreased",
+          "test_misuse",
+          "test_unread_change_is_not_a_pass",
+          "test_count_drop_with_a_tests_path_absent_at_base",
+          "test_marker_in_tests_path_outside_scope",
+          "test_marker_on_line_starting_with_plus_plus",
+          "test_count_drop_under_a_glob",
+          "test_count_drop_in_each_script_extension",
+          "test_git_configuration_hides_nothing",
+          "test_untracked_file_name_forms",
+          "test_marker_in_a_tracked_file_git_treats_as_binary",
+          "test_tracked_test_file_matching_an_ignore_rule_is_counted",
+          "test_glob_that_names_directories",
+          "test_copy_detection_setting_hides_no_marker",
+          "test_rename_detection_setting_changes_nothing"
+        ]
+      }
+    },
+    {
+      "check": "diff-coverage.sh",
+      "kind": "gate",
+      "article": "tests-are-evidence",
+      "inspects": "The share of added or modified lines that a component's coverage report marks as covered, judged by a third-party tool against the threshold of the profile. QA runs it, and the uncovered lines are findings. Its proof runs a stub in place of that tool: the wrapper is proven, the tool is not.",
+      "does_not_see": [
+        {
+          "limit": "It checks that the report exists, not what it holds or how old it is.",
+          "test": "test_limit_report_content_not_read"
+        }
+      ],
+      "runs_when": "In QA, only when `gates.coverage_changed_lines` is set and the component has `coverage`.",
+      "lifted_by": "Leaving `gates.coverage_changed_lines` or the component's `coverage` out, or dropping QA with `exec.skip`. Never `CONCLAVE_ALLOW`.",
+      "proof": {
+        "file": "tests/test_gate_diff_coverage.py",
+        "tests": [
+          "test_misuse",
+          "test_no_diff_cover_found",
+          "test_exit_code_passed_through",
+          "test_stub_receives_report_base_threshold"
+        ]
+      }
+    },
+    {
+      "check": "docs-link-check.py",
+      "kind": "gate",
+      "article": "docs-match-code",
+      "inspects": "Links only: the links of the documentation files it is given and the links to them from any Markdown file git lists, each target resolved on disk. It is run by the docs-writer on the files it touched, when writing and when auditing, not by QA or the verifier. The docs-writer repairs what it may edit and reports the rest under `gaps`; nothing stops the run.",
+      "does_not_see": [
+        {
+          "limit": "A broken link in a file it was not given, to a target it was not given, is not reported.",
+          "test": "test_unrelated_link"
+        },
+        {
+          "limit": "A link inside a code block or a code span is read as text.",
+          "test": "test_code_fence_and_span"
+        },
+        {
+          "limit": "A web link is not checked, and no agent asks for that check.",
+          "test": "test_web_offline_by_default"
+        }
+      ],
+      "runs_when": "Whenever the docs-writer writes or audits, before it returns: in the documentation phase, and for a finding in a documentation file that is routed to it in another phase.",
+      "lifted_by": "Nothing, for a docs-writer that runs. `exec.skip` drops only the documentation phase, not a finding routed to the docs-writer. Never `CONCLAVE_ALLOW`.",
+      "proof": {
+        "file": "tests/test_docs_links.py",
+        "tests": [
+          "test_missing_file",
+          "test_missing_anchor_same_file",
+          "test_moved_file",
+          "test_clean",
+          "test_misuse"
+        ]
+      }
+    }
+  ],
+  "overrides": [
+    {
+      "variable": "CONCLAVE_ALLOW",
+      "value": "<rule>",
+      "lifts": "The guard rule of that name, or several separated by commas. The rule is skipped, and the hook says so on stderr when it would have denied. `no-secret-in-output` is the exception: its own name does not lift it. An article name does nothing here.",
+      "proof": {
+        "file": "plugins/conclave/hooks/test_guard.py",
+        "tests": [
+          "override: CONCLAVE_ALLOW by rule name skips that rule only",
+          "override: CONCLAVE_ALLOW=no-secret-in-output still refuses a final message"
+        ]
+      }
+    },
+    {
+      "variable": "CONCLAVE_ALLOW",
+      "value": "all",
+      "lifts": "Every check of the hooks, the redaction of secrets in tool results included. Nothing is said when it applies.",
+      "proof": {
+        "file": "plugins/conclave/hooks/test_guard.py",
+        "tests": [
+          "override: CONCLAVE_ALLOW=all lets a denied call through"
+        ]
+      }
+    },
+    {
+      "variable": "CONCLAVE_ALLOW",
+      "value": "no-guard",
+      "lifts": "The same as `all`: every check of the hooks, the redaction of secrets in tool results included, with nothing said.",
+      "proof": {
+        "file": "plugins/conclave/hooks/test_guard.py",
+        "tests": [
+          "override: CONCLAVE_ALLOW=no-guard lets a denied call through"
+        ]
+      }
+    },
+    {
+      "variable": "CONCLAVE_ALLOWED_HOSTS",
+      "value": "<hosts>",
+      "lifts": "Host names separated by commas, added with their subdomains to the ones `send-data-out` lets data go to. A literal credential is still denied.",
+      "proof": {
+        "file": "plugins/conclave/hooks/test_guard.py",
+        "tests": [
+          "override: CONCLAVE_ALLOWED_HOSTS admits a listed host"
+        ]
+      }
+    },
+    {
+      "variable": "CONCLAVE_PII_ALLOW",
+      "value": "<values>",
+      "lifts": "Values separated by commas that `pii` accepts, such as a contact the project publishes: an email address, a phone number, a home directory without what follows it, or the local git name or email. A home directory is listed in its Linux form (the `home` directory at the root, then the user name) whatever form the text uses: listed only in its macOS or Windows form, it lifts nothing. The session user's own is listed in both forms when it has another. A payment card, bank account or national id number listed here is still reported; only `pii`, `all` or `no-guard` in `CONCLAVE_ALLOW` lifts those.",
+      "proof": {
+        "file": "plugins/conclave/hooks/test_guard.py",
+        "tests": [
+          "override: CONCLAVE_PII_ALLOW accepts a listed value",
+          "override: CONCLAVE_PII_ALLOW takes a home directory in its Linux form only",
+          "override: CONCLAVE_PII_ALLOW takes the user's own home directory in both forms"
+        ]
+      }
+    }
+  ]
+}

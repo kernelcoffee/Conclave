@@ -33,5 +33,21 @@ repository named like a longer profile path, or an inner directory named like it
 the fix to the wrong owner or leave a relative copy of the same defect judged apart. The file
 the agents read is not affected.
 
+## Findings on the project's constitution
+
+No agent may edit a file `profile.constitution` names, so a confirmed finding, a challenge, a
+cross-check mismatch, a scope check, a test engineer's bug or a QA item on one is sent to no
+agent to fix. A challenge or a cross-check mismatch is held, then judged by refuters in the
+review stage like the other carried findings, and reaches the user only if it survives. A
+scope check's change goes to no refuter, since it is a measured fact. The
+[stop these findings produce](../reference/exec.md#stops-about-the-projects-constitution) is
+closed by the user's answer: the same text at the same place is not asked again.
+
+The test engineer and QA never word a defect twice the same way. For QA, any earlier answer
+about the file is enough: its later items there are logged and stay in the result. The test
+engineer's later bugs on a file are logged only once the user has answered about a bug the
+test engineer proved there (lens `bugfix`); an answer about another finding on the file does
+not silence them.
+
 `review-team` applies the same merge, so each confirmed and each refuted finding appears once
 in its result with its lenses; it routes nothing.

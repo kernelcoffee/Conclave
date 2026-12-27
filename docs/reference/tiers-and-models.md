@@ -17,14 +17,17 @@ the profile with `tier_overrides.contract_by_default` / `design_duel_by_default`
 
 | Option | Mechanism | Cost |
 |---|---|---|
-| `exec.contract` | Test-first: the test engineer writes failing tests with a declared expected failure each; the test auditor confirms every one fails exactly as declared and is not a tautology; the verifier freezes them with `bin/freeze.sh`; devs may not edit them and the verifier checks after every write phase | about 3 agents |
+| `exec.contract` | Test-first: the test engineer writes failing tests with a declared expected failure each; the test auditor confirms every one fails exactly as declared and is not a tautology; the verifier freezes them with `bin/freeze.sh`; devs may not edit them and the verifier checks them after the build, the challenge, each fix round and the bug fixes that follow the test engineer, and QA once more | about 3 agents |
 | `exec.design: "duel"` | Two devs with specialities named by the architect each design, then critique the other; the architect judges disagreements or declares them undecidable (a human decision) | 4 or 5 agents |
-| `profile.gates.mutation_probes` | After review is clean, the test auditor sabotages the implementation once per test and requires the test to fail, restoring the tree and proving it by checksum; the test engineer repairs tests that survived, once | 1 to 3 agents, plus a rebuild per probe on compiled stacks |
+| `profile.gates.mutation_probes` (leave off, see below) | After review is clean, the test auditor sabotages the implementation once per test and requires the test to fail, restoring the tree and proving it by checksum; the test engineer repairs tests that survived, once | 1 to 3 agents, plus a rebuild per probe on compiled stacks |
 
 Always on at T2 and above: the `verifier` (sonnet, low effort) runs `bin/scope-check.sh`
-after Build, after each Fix round and after test-engineer bug fixes. Out-of-scope files go
-back to their owner once; QA runs the same gate at the end. The docs phase ends with a
+after Build, after Challenge, after each Fix round and after test-engineer bug fixes. Out-of-scope files go
+back to their owner once (a file of the project's constitution stops the run for the user instead); QA runs the same gate at the end. The docs phase ends with a
 second `docs-writer` call in audit mode and a fix pass when it reports corrections.
+
+Mutation probes stay off until their restore procedure is fixed, because it can discard
+uncommitted work: see [Mechanical gates](gates.md#mutation-probes-stay-off).
 
 ## Model and effort policy
 
@@ -63,7 +66,8 @@ Off by default; each one is a flag on `/conclave` or a profile setting.
 - `--duel` (`exec.design = "duel"`): two devs with the specialities the architect names
   propose a design, critique each other, and the architect judges or merges. About five
   extra agents; `tier_overrides.design_duel_by_default` makes it the T3 default.
-- `gates.mutation_probes` (profile): after the build passes, the test-auditor sabotages
+- `gates.mutation_probes` (profile): after the review comes out clean, the test-auditor sabotages
   the implementation once per contract test, requires the test to fail, restores the file
   and proves it by checksum. Catches tests that pass for the wrong reason; one rebuild per
-  probe, so costly on compiled stacks.
+  probe, so costly on compiled stacks. Leave it off for now:
+  [why](gates.md#mutation-probes-stay-off).

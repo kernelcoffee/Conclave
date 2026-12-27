@@ -22,6 +22,9 @@ plugins/conclave/
   skills/<command>/SKILL.md         /conclave, /conclave:init, :plan, :review, :release, :audit
   skills/stack-<name>/SKILL.md      stack knowledge packs (not user-invocable)
   skills/writing-docs/SKILL.md      document structure and Mermaid patterns (docs-writer, lead)
+  skills/constitution/SKILL.md      generated: the constitution as every agent receives it; never edited by hand
+  constitution/                     the source: README.md (preamble, precedence), absolutes.md, engineering.md,
+                                    records.md (dated reasons), register.json (each hook and gate tied to its article)
   workflows/dev-team.js             the pipeline; shaped by exec from the lead
   workflows/plan-team.js            plan only: analysis stage, then design study (exec.mode design), pm, architect
   workflows/review-team.js          review and refute only
@@ -33,6 +36,8 @@ plugins/conclave/
   hooks/hooks.json, hooks/guard.py  guardrails the harness enforces (secrets, git, scope); test_guard.py
   templates/conclave.json           profile template
   schemas/conclave.schema.json      profile schema
+tools/render_constitution.py        writes the generated skill and the rule in each carrier; not shipped
+tests/test_gate_*.py                one test file per gate script, with tests/gate_fixtures.py
 docs/explanation/                   principles, task lifecycle, review findings, guardrails, agent file conventions
 docs/reference/                     tiers and models, profile, exec and return shapes, roles, commands, gates, stack packs
 docs/how-to/                        update or develop the plugin, check web links, migrate, add a stack
@@ -51,6 +56,8 @@ python3 -I tests/test_docs_links.py                  # link check script, on thr
 python3 -I plugins/conclave/hooks/test_guard.py      # guardrail rules, offline
 python3 -I tests/check_repo.py --base origin/main   # JSON, schema, packs, version bump
 node tests/workflows.test.mjs                       # workflow control flow
+python3 -I tools/render_constitution.py             # regenerate the skill and the rule; --check lists stale copies
+(for t in tests/test_gate_*.py; do python3 -I "$t" || exit 1; done)   # the four gate scripts
 ```
 
 Workflow scripts use top-level `return`, which `node --check` rejects on its own. To
@@ -70,6 +77,10 @@ with `const meta`, in a scratch copy.
   Change both or neither.
 - Adding a stack: a `skills/stack-<name>/SKILL.md` with the five sections, the enum entry
   in the schema, a row in `docs/reference/stack-packs.md`. No agent or script changes.
+- The constitution is edited in `plugins/conclave/constitution/` only: an article's Summary
+  or Limits line, then `python3 -I tools/render_constitution.py`. A changed line needs a new
+  dated entry in `records.md`. The generated skill and the rule between the markers in
+  agent files, command skills and workflow scripts are never edited by hand.
 - Plugin agents ignore `permissionMode`, `hooks` and `mcpServers`. Write limits are prose.
 - Subagents never commit. The lead proposes a commit and waits. The guardrail hooks
   enforce this and the secrets, history and scope rules; a deny reason never contains
@@ -92,4 +103,6 @@ with `const meta`, in a scratch copy.
 - Bump `version` in both `plugins/conclave/.claude-plugin/plugin.json` and
   `.claude-plugin/marketplace.json` together, in every change that touches `plugins/`:
   installs are cached by version, so an unchanged version never reaches users. CI
-  (`.github/workflows/ci.yml`) fails a pull request that forgets.
+  (`.github/workflows/ci.yml`) fails a pull request that forgets. Then run
+  `python3 -I tools/render_constitution.py`: the generated skill carries the version, and
+  the repository check fails on a bump without it.

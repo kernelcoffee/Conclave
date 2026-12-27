@@ -81,6 +81,63 @@
   guardrail the rule cites and no row leaves "Enforced by" empty, and the continue skill's T2
   resume prints each Unknown with what would settle it and the recommendation; the checks are
   first run on known-bad variants as well;
+- in the same rules, a backticked name is a rule of guard.py or an article of the constitution and
+  never both, the README row names the articles its rule cites, and no rule says what an article
+  says, in its own former words or in a clause of a Summary; with --base, rule 12 is the base's,
+  until the task that rewords it removes that check;
+- the five files of plugins/conclave/constitution/ exist; the two tiers hold the twenty articles, ten
+  and ten, in order, in the grammar tools/render_constitution.py reads (one Summary and one Limits
+  line each, and no second one further down), with the checks pinned for each, no name shared with a guard rule, a Derivation that
+  resolves to a dated record, and the prose the permitted cases need; README.md holds the preamble and
+  the nine parts of the precedence; no file there, nor the generated skill, holds a web address, an
+  email address or a home path (a name is for a reader to find); the check is first run on known-bad
+  variants as well;
+- records.md holds the dated entry of the amendment to ten and ten articles, which names the entries
+  it corrects; the check is first run on known-bad variants as well;
+- with --base, a changed Summary, Limits or Enforced-by line, an article moved to the other tier, or a
+  changed preamble or precedence, comes with a new record and a record of the base is unchanged, against the commit the branch left; a base git
+  cannot read is a failure;
+- skills/constitution/SKILL.md, read without the render tool, is not invocable by the user, opens with
+  the marker and the version of both manifests, and holds the preamble, the precedence and the Summary
+  and the Limits of each article in order, and no path, address, prose or text the harness would act
+  on; the check is first run on known-bad variants as well;
+- every agent file preloads that skill and holds the rule once between its markers, above `## Rules` in
+  lead.md; the review, audit, release and init skills hold it and any other user-invocable skill reads
+  lead.md; the constant of the three workflow scripts evaluates to it; the rule is the five lines written
+  here, word for word, names the skill, its file, the plugin directory and what to do without the text,
+  and holds no version and no address; the checks are first run on known-bad variants as well;
+- no agent file, no other skill and no workflow script holds the text of an article or a line of the
+  precedence; the check is first run on known-bad variants as well;
+- the render tool finds nothing to do on this tree; run on a copy of it, it reports an amended article
+  or a version bump as the skill alone, names each stale, missing, doubled or hand-edited copy and each
+  agent file without the preload, changes nothing outside the markers and the frontmatter entry, keeps
+  the mode of a file, leaves no temporary file, and names the file and writes nothing when it refuses;
+- no text file git lists names an article that an amendment retired, records.md excepted; the check is
+  first run on known-bad trees as well;
+- the lead restores an agent's edit to a frozen test by an edit, proves it on the old sums, and takes new
+  sums only after the user's own correction and only when no other file differs, the one time it changes
+  the sums in the state a run hands back; the check is first run on known-bad variants as well;
+- the dev's rule on a wrong contract, the verifier's on a command that cannot run, the plan template's
+  Contracts placeholder and the lead's lines on an interface at T2, on refuted findings and on a state too
+  large to pass say what the articles they once contradicted say; the check is first run on known-bad
+  variants as well;
+- /conclave:init keeps the values the user filled in and copies a profile git cannot give back before
+  `--force` overwrites it, under the directory git is told to ignore; the git command it asks with is run
+  on a scratch repository in each state the file can be in, and the copy is not listed there;
+- constitution/register.json has one row for each guard rule and each script of bin/, with every
+  field filled, the article whose Enforced-by line lists it, and proofs that resolve to a test; each
+  `test_limit_` function of a gate's tests is under does_not_see in its row; its
+  overrides are every CONCLAVE_ variable and every value guard.py tests, read from its source, where
+  a use that cannot be classified is a failure; the check is first run on known-bad variants as well;
+- the schema accepts `constitution` as a list of sources with paths inside the project and short
+  one-line headings and rejects everything else; the profile template leaves it out; the lead and
+  /conclave:init ask for it once, never when it is set, never write a file it names and list that
+  file under `docs.never`, and
+  /conclave:plan asks before its first launch; whoever uses the key checks first that git lists each file
+  and that it does not lead out of the project; the T1 reviewer's prompt, the audit and the release carry the same pointer to it; the check is first run
+  on known-bad variants as well;
+- .github/workflows/ci.yml runs each tests/test_gate_*.py file; the check is first run on known-bad
+  workflows as well;
 - each of docs/tutorials/, docs/how-to/, docs/reference/ and docs/explanation/ that exists has
   a README.md index that links every other Markdown file under it, and the root README.md links
   that index, by relative inline Markdown links; the check is first run on known-bad trees as
@@ -92,14 +149,20 @@
   nothing for an unchanged version.
 Exit 1 on any failure.
 """
+import ast
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+from datetime import date
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 PLUGIN = ROOT / "plugins" / "conclave"
@@ -1974,10 +2037,13 @@ RULE_NEEDLES = {
                                   "candidate for a later task", "do not build it"],
     "The user's word": ["only these", "confirming the Analysis", "approving the plan", "each decision",
                         "the go after a stage at pace `step`", "creating a branch", "creating the commits",
-                        "pushing and opening the pull request", "a prompt a guardrail raises", "`commit-approval`",
-                        "`pii`", "every question a section below puts to the user", "Never guess an answer",
-                        "never reopened"],
-    "Guardrails": ["never work around one", "`CONCLAVE_ALLOW`", "rewriting history", "exact commands",
+                        "pushing and opening the pull request",
+                        # no rebase here: `no-destruction` forbids it, whatever the user answers
+                        "a merge, a revert, a cherry-pick and any publication", "most raise none",
+                        "a prompt a guardrail raises", "`commit-approval`", "`pii`",
+                        "every question a section below puts to the user", "`user-decides`"],
+    "Guardrails": ["`secrets`", "`confidentiality`", "`user-publishes`", "`workspace`", "`no-destruction`", "`guardrails-hold`",
+                   "tell the user what was blocked and why", "`CONCLAVE_ALLOW`", "rewriting history", "exact commands",
                    "secret or personal value left as a placeholder"],
     "Small slices": ["several independent changes", "separate tasks", "one at a time"],
     "Tier before tokens": ["before spending", "after each stage", "more than half"],
@@ -1987,17 +2053,17 @@ RULE_NEEDLES = {
     "Unknowns with a recommendation": ["analysis checkpoint", "what would settle it", "recommendation"],
     "After approval": ["approval gate", "accepts edits without asking", "still wait for their word",
                        "a shell command can still raise a permission prompt", "switch back",
-                       "Never change the mode or a permission setting yourself"],
-    "Commits": ["Never run `git commit` without the user's approval", "`commit-approval`", "by name",
-                "never the whole tree", "Subagents never commit", "`subagent-no-git`"],
-    "Push and pull request": ["Never run `git push` without the user's approval", "`commit-approval`",
-                              "`protect-history`", "After the last commit", "separate question",
+                       "stay the user's to change", "`guardrails-hold`"],
+    "Commits": ["`user-publishes`", "propose it and run it once the user agrees", "`commit-approval`", "by name",
+                "never the whole tree", "`subagent-no-git`"],
+    "Push and pull request": ["`user-publishes`", "`commit-approval`", "`protect-history`", "After the last commit", "separate question",
                               "push the branch and open the pull request"],
     "Your own work": ["No shortcuts", "the checklist the reviewers apply", "two or three sentences", "with the reason",
                       "fix it as part of the task"],
 }
 # The line above the first rule that says how to read their order.
-READING_ORDER_NEEDLES = ["Rules 1 to 4", "rules 5 to 11", "rule 12"]
+READING_ORDER_NEEDLES = ["Rules 1 to 4", "rules 5 to 11", "rule 12",
+                         "the article states it and the rule gives the procedure"]
 # The procedure blocks that close a gap: (name, the start of the block in lead.md, what it must say).
 # The branch starts at `profile.base`, a remote-tracking ref by default; without `--no-track` that
 # ref becomes the new branch's upstream and a plain push aims at the default branch. The push then
@@ -2201,12 +2267,14 @@ GOOD_RULE_BODIES = {
         "candidate for a later task; do not build it."),
     "The user's word": (
         "Wait for the user's word on only these: confirming the Analysis, approving the plan, each decision, the go "
-        "after a stage at pace `step`, creating a branch, creating the commits, pushing and opening the pull "
-        "request, and a prompt a guardrail raises (`commit-approval`, `pii`). A decision is every question a "
-        "section below puts to the user. Never guess an answer; a decision is never reopened."),
+        "after a stage at pace `step`, creating a branch, creating the commits, pushing and opening the pull request, "
+        "a merge, a revert, a cherry-pick and any publication (most raise none), and a prompt a guardrail "
+        "raises (`commit-approval`, `pii`). A decision is every question a "
+        "section below puts to the user. `user-decides` governs every answer."),
     "Guardrails": (
-        "A denial: never work around one; the user sets `CONCLAVE_ALLOW`. When one blocks rewriting history, give "
-        "the exact commands, any secret or personal value left as a placeholder."),
+        "The hooks enforce `secrets`, `confidentiality`, `user-publishes`, `workspace` and `no-destruction`. On a denial "
+        "`guardrails-hold` applies: tell the user what was blocked and why; the user sets `CONCLAVE_ALLOW`. When one "
+        "blocks rewriting history, give the exact commands, any secret or personal value left as a placeholder."),
     "Small slices": "A request with several independent changes is proposed as separate tasks, run one at a time.",
     "Tier before tokens": "Say the tier before spending and the count after each stage; explain more than half over.",
     "Branch": (
@@ -2217,21 +2285,22 @@ GOOD_RULE_BODIES = {
         "At the analysis checkpoint, each Unknown with what would settle it and your recommendation."),
     "After approval": (
         "At the approval gate, say the mode that accepts edits without asking and what will still wait for their "
-        "word; say that a shell command can still raise a permission prompt; switch back at the end. Never change "
-        "the mode or a permission setting yourself."),
+        "word; say that a shell command can still raise a permission prompt; switch back at the end. The mode and "
+        "the settings stay the user's to change (`guardrails-hold`)."),
     "Commits": (
-        "Never run `git commit` without the user's approval; `commit-approval` asks. Stage by name, never the "
-        "whole tree. Subagents never commit; `subagent-no-git`."),
+        "`user-publishes` governs a commit: propose it and run it once the user agrees; `commit-approval` asks. "
+        "Stage by name, never the whole tree. `subagent-no-git` blocks a subagent."),
     "Push and pull request": (
-        "Never run `git push` without the user's approval; `commit-approval` asks and `protect-history` guards the "
-        "default branch. After the last commit, a separate question: push the branch and open the pull request."),
+        "`user-publishes` governs a push: `commit-approval` asks and `protect-history` guards the default branch. "
+        "After the last commit, a separate question: push the branch and open the pull request."),
     "Your own work": (
         "No shortcuts; the checklist the reviewers apply applies to you. Reports in two or three sentences, a "
         "wrong finding with the reason, and fix it as part of the task when the profile is wrong."),
 }
 GOOD_RULES_PIECES = {
     "opening": "You lead a team.\n\n",
-    "rules": RULES_HEADING + "\n\nRules 1 to 4 always hold, rules 5 to 11 follow the task, rule 12 is yours.\n\n",
+    "rules": RULES_HEADING + "\n\nRules 1 to 4 always hold, rules 5 to 11 follow the task, rule 12 is yours. "
+             "Where a rule cites an article, the article states it and the rule gives the procedure.\n\n",
     "before": (f"{RULES_BEFORE}\n\n1. Read the profile.\n2. Read the task. A branch belongs to another task when "
                "the `- **Branch:**` line of another task's plan document names it (via `plan_doc`) or by "
                "`git log --oneline <profile.base>..HEAD`.\n\n"),
@@ -2321,6 +2390,11 @@ for needle in COMMIT_NEEDLES:
         {LEAD_REL: standing_lead(**piece_without("commit", needle)), PLAN_TEMPLATE_REL: GOOD_TEMPLATE_UNKNOWNS},
         f"the Commit proposal no longer says {needle!r}")
 BAD_RULE_CONTENT.update({
+    "a rebase offered on the user's word": (
+        {LEAD_REL: standing_lead(bodies={"The user's word": GOOD_RULE_BODIES["The user's word"].replace(
+            "a merge, a revert", "a merge, a rebase, a revert")}),
+         PLAN_TEMPLATE_REL: GOOD_TEMPLATE_UNKNOWNS},
+        "the rule *The user's word* no longer says 'a merge, a revert, a cherry-pick and any publication'"),
     "the push asked in the commit question": (
         {LEAD_REL: standing_lead(commit=GOOD_RULES_PIECES["commit"].replace(
             "to approve.", "to approve the commits and the push."), push=""),
@@ -2414,22 +2488,86 @@ if len(errors) == errors_before_rules:
        f"({len(BAD_RULES_SECTION) + len(BAD_RULE_CONTENT) + len(BAD_RULES_MIRROR)} bad variants rejected)")
 
 
+def load_script(script, name, rel, unchecked):
+    """The Python script as a module and no problem, or None and why it cannot be read or parsed; the
+    message names it as rel and says what is then not checked."""
+    spec = importlib.util.spec_from_file_location(name, script)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    # Only these two are caught: any other error comes from the script's own code, and ends the run
+    # with the traceback that says where.
+    except (OSError, SyntaxError) as error:
+        del sys.modules[spec.name]
+        return None, [f"{rel}: cannot be loaded, so {unchecked} is not checked: {type(error).__name__}: {error}"]
+    return module, []
+
+
+# The constitution: the texts, and the tool whose parser reads them. The rules of the lead cite the
+# articles, so they are read here; the texts themselves are checked further down.
+CONSTITUTION_DIR = "plugins/conclave/constitution"
+CONSTITUTION_FILES = ["README.md", "absolutes.md", "engineering.md", "records.md", "register.json"]
+TIER_FILES = {"Absolutes": "absolutes.md", "Engineering": "engineering.md"}
+RENDER_REL = "tools/render_constitution.py"
+# Articles an amendment renamed or moved. In pieces, so that a search for them finds the records alone.
+RETIRED_ARTICLES = ["personal" + "-data", "project-constitution" + "-untouched"]
+
+
+def constitution_file_problems(root):
+    """The files of the constitution missing from the repository at root, one message each."""
+    return [f"{CONSTITUTION_DIR}/{name}: missing" for name in CONSTITUTION_FILES
+            if not (root / CONSTITUTION_DIR / name).is_file()]
+
+
+errors_before_sources = len(errors)
+GOOD_CONSTITUTION_TREE = {f"{CONSTITUTION_DIR}/{name}": "x\n" for name in CONSTITUTION_FILES}
+if problems_on_tree(constitution_file_problems, GOOD_CONSTITUTION_TREE):
+    fail("constitution files check rejects a tree that has the five files")
+for name in CONSTITUTION_FILES:
+    rel = f"{CONSTITUTION_DIR}/{name}"
+    got = problems_on_tree(constitution_file_problems, {k: v for k, v in GOOD_CONSTITUTION_TREE.items() if k != rel})
+    if got != [f"{rel}: missing"]:
+        fail(f"constitution files check on a tree without {rel}: expected one problem naming it, got {got}")
+render, render_problems = load_script(ROOT / RENDER_REL, "render_constitution", RENDER_REL, "the constitution")
+for problem in constitution_file_problems(ROOT) + render_problems:
+    fail(problem)
+# None when a file or the tool is missing, which is already a failure; the checks that read the
+# texts are then not run.
+real_constitution = None
+real_summaries = {}
+if len(errors) == errors_before_sources:
+    real_constitution = {name: (ROOT / CONSTITUTION_DIR / name).read_text() for name in CONSTITUTION_FILES}
+    real_summaries = {article.name: article.summary for name in TIER_FILES.values()
+                      for article in render.parse_tier(real_constitution[name])[0]}
+    ok(f"{CONSTITUTION_DIR}/ holds its {len(CONSTITUTION_FILES)} files ({len(CONSTITUTION_FILES)} bad trees rejected)")
+
+
 # Around the standing rules: the line that says how to read their order opens the section, above
 # the first rule; a sentence of a rule is not restated word for word in a procedure section (the
 # list is the only statement, the sections below say how); every guardrail a rule or the README's
-# "Enforced by" column cites is a rule guard.py has, under its existing name, and the README row of
-# a rule names every guardrail the rule in lead.md cites, so the user sees who enforces it; and the
-# continue skill, which restates what the T2 checkpoint stop prints on a resume, prints the
+# "Enforced by" column cites is a rule guard.py has, under its existing name, or an article of the
+# constitution, never both; the README row of a rule names every guardrail and article the rule in
+# lead.md cites, so the user sees who enforces it; a rule that an article states cites the article and
+# does not say it again; and the continue skill, which restates what the T2 checkpoint stop prints on a resume, prints the
 # recommendation with each Unknown too.
 GUARD_REL = "hooks/guard.py"
 GUARD_RULES_START = "Rules (names used in the deny reason"
 GUARD_RULE_LINE = re.compile(r"^  ([a-z]+(?:-[a-z]+)*) {2,}\S", re.M)
-CITED_GUARD_RULE = re.compile(r"`([a-z]+(?:-[a-z]+)+|pii)`")
+BACKTICKED_NAME = re.compile(r"`([a-z]+(?:-[a-z]+)*)`")
 ENFORCED_BY = "Enforced by"
 RESTATED_MIN = 40
 CONTINUE_REL = "skills/continue/SKILL.md"
 CONTINUE_T2_RESUME = "   - At T2 outside a plan-only run"
 CONTINUE_T2_NEEDLES = ["Unknowns", "what would settle it", "recommendation"]
+# What the rules said before an article did: a rule that says it again has two statements to keep in step.
+RETIRED_RULE_SENTENCES = [
+    "Never guess an answer", "never reopened", "Never change the mode or a permission setting yourself",
+    "Never run `git commit` without the user's approval", "Subagents never commit",
+    "Never run `git push` without the user's approval"]
+# A part of a Summary between commas that is shorter than this is a word of a list ("commit",
+# "pushes"), which a rule may use without restating the article.
+CLAUSE_MIN_WORDS = 4
 
 
 def guard_rule_names(guard_text):
@@ -2482,10 +2620,26 @@ def readme_rule_table(readme_text):
     return cells[separator - 1], cells[separator + 1:]
 
 
-def rules_enforcement_problems(lead_text, readme_text, guard_names):
-    """Every guardrail name a rule of lead.md or the README's "Enforced by" column cites that guard.py
-    lacks, every README row whose "Enforced by" cell is empty, and every guardrail a rule of lead.md
-    cites that its README row does not name, one message each."""
+def cited_names(text, guard_names, article_names):
+    """The names text cites in backticks: every hyphenated one, and a single word (`pii`, `secrets`)
+    only when it is a guardrail or an article, since `step` is neither and no citation."""
+    return [name for name in BACKTICKED_NAME.findall(text)
+            if "-" in name or name in guard_names or name in article_names]
+
+
+def citation_problem(name, guard_names, article_names):
+    """Why name does not resolve to exactly one of the two sets, or an empty string."""
+    if name in guard_names and name in article_names:
+        return f"cites `{name}`, which is both a rule of {GUARD_REL} and an article of the constitution"
+    if name not in guard_names and name not in article_names:
+        return f"cites `{name}`, which is neither a rule of {GUARD_REL} nor an article of the constitution"
+    return ""
+
+
+def rules_enforcement_problems(lead_text, readme_text, guard_names, article_names):
+    """Every name a rule of lead.md or the README's "Enforced by" column cites that is not either a
+    guardrail or an article, every README row whose "Enforced by" cell is empty, and every name a rule
+    of lead.md cites that its README row does not, one message each."""
     table = readme_rule_table(readme_text)
     if table is None:
         return [f"{README_REL}: no table under `{RULES_HEADING}`"]
@@ -2498,19 +2652,44 @@ def rules_enforcement_problems(lead_text, readme_text, guard_names):
     for title, cell in enforced.items():
         if not cell:
             problems.append(f"{README_REL}: the `{RULES_HEADING}` row {title!r} says nothing under {ENFORCED_BY!r}")
-        for name in CITED_GUARD_RULE.findall(cell):
-            if name not in guard_names:
-                problems.append(f"{README_REL}: the `{RULES_HEADING}` row {title!r} cites `{name}`, "
-                                f"which is no rule of {GUARD_REL}")
+        for name in cited_names(cell, guard_names, article_names):
+            why = citation_problem(name, guard_names, article_names)
+            if why:
+                problems.append(f"{README_REL}: the `{RULES_HEADING}` row {title!r} {why}")
     for _, title, body in rule_items(lead_text):
         if title is None:
             continue
-        for name in CITED_GUARD_RULE.findall(body):
-            if name not in guard_names:
-                problems.append(f"{LEAD_REL}: the rule *{title}* cites `{name}`, which is no rule of {GUARD_REL}")
+        for name in cited_names(body, guard_names, article_names):
+            why = citation_problem(name, guard_names, article_names)
+            if why:
+                problems.append(f"{LEAD_REL}: the rule *{title}* {why}")
             elif title in enforced and f"`{name}`" not in enforced[title]:
                 problems.append(f"{README_REL}: the `{RULES_HEADING}` row {title!r} does not name `{name}`, "
                                 f"which the rule in {LEAD_REL} cites")
+    return problems
+
+
+def summary_clauses(summary):
+    """The parts of a Summary that state something on their own: each part between semicolons, and
+    each part of those between commas that is long enough to be more than a word of a list."""
+    parts = [part.strip(" .") for part in summary.split(";")]
+    pieces = [piece.strip() for part in parts for piece in part.split(",")]
+    return parts + [piece for piece in pieces if len(piece.split()) >= CLAUSE_MIN_WORDS and piece not in parts]
+
+
+def rules_article_problems(lead_text, summaries):
+    """Every rule of lead.md that says what an article says, in the words the rules used before or in
+    the words of a Summary; summaries maps an article's name to its Summary."""
+    problems = []
+    for _, title, body in rule_items(lead_text):
+        if title is None:
+            continue
+        lowered = body.lower()
+        problems += [f"{LEAD_REL}: the rule *{title}* says {sentence!r} again; cite the article that states it"
+                     for sentence in RETIRED_RULE_SENTENCES if sentence.lower() in lowered]
+        problems += [f"{LEAD_REL}: the rule *{title}* restates the article `{name}`; cite it instead"
+                     for name, summary in summaries.items()
+                     if any(clause.lower() in lowered for clause in summary_clauses(summary))]
     return problems
 
 
@@ -2534,9 +2713,20 @@ GOOD_GUARD = ('"""Guardrails.\n\nModes (first argument):\n  pre   PreToolUse   d
               "  pii                  personal data\n\n"
               'Overrides come from the environment:\n  CONCLAVE_ALLOW=rule,rule   skip\n"""\n')
 GOOD_GUARD_NAMES = guard_rule_names(GOOD_GUARD)
-ENFORCED_CELLS = {"The user's word": "the lead; `commit-approval` and `pii` raise the prompts",
-                  "Commits": "`commit-approval`, `subagent-no-git`",
-                  "Push and pull request": "`commit-approval`, `protect-history`"}
+GOOD_SUMMARIES = {
+    "secrets": "Never read, write or print a secret.",
+    "confidentiality": "Personal data is confidential: send it nowhere the user has not allowed.",
+    "workspace": "Write only in the project; change nothing in the folders of a tool.",
+    "user-publishes": "Only the user's word commits or pushes; a subagent never does.",
+    "no-destruction": "Nothing destructive or global; no rewritten history.",
+    "guardrails-hold": "A blocked action is never worked around; never set an override or a permission mode yourself.",
+    "user-decides": "Never guess the user's answer, never reopen a decision the user made."}
+GOOD_ARTICLE_NAMES = set(GOOD_SUMMARIES)
+ENFORCED_CELLS = {"The user's word": "the lead, under `user-decides`; `commit-approval` and `pii` raise the prompts",
+                  "Guardrails": "`secrets`, `confidentiality`, `user-publishes`, `workspace`, `no-destruction`, `guardrails-hold`",
+                  "After approval": "the lead, under `guardrails-hold`",
+                  "Commits": "`user-publishes`: `commit-approval`, `subagent-no-git`",
+                  "Push and pull request": "`user-publishes`: `commit-approval`, `protect-history`"}
 
 
 def enforced_readme(cells=None, header="| Rule | What it means | Enforced by |"):
@@ -2555,21 +2745,33 @@ BAD_RULES_AROUND = {
                                  + GOOD_RULES_PIECES["before"]),
         "does not open with the line that says how to read"),
     "a rule restated in a procedure section": (
-        "restated", standing_lead(gate=GOOD_RULES_PIECES["gate"] + "Stage each file by name. Never run `git push` "
-                                  "without the user's approval.\n\n"),
+        "restated", standing_lead(gate=GOOD_RULES_PIECES["gate"] + "Stage each file by name. `commit-approval` asks "
+                                  "and `protect-history` guards the default branch.\n\n"),
         "the rule *Push and pull request* is restated outside `## Rules`"),
     "a rule citing a guardrail guard.py lacks": (
         "enforcement", standing_lead(bodies={"Commits": GOOD_RULE_BODIES["Commits"].replace(
             "`subagent-no-git`", "`subagent-no-commit`")}),
-        "the rule *Commits* cites `subagent-no-commit`, which is no rule of hooks/guard.py"),
+        "the rule *Commits* cites `subagent-no-commit`, which is neither a rule of hooks/guard.py nor an article"),
+    "a rule citing an article that does not exist": (
+        "enforcement", standing_lead(bodies={"Small slices": GOOD_RULE_BODIES["Small slices"] + " `small-steps` holds."}),
+        "the rule *Small slices* cites `small-steps`, which is neither"),
     "a README row citing a guardrail guard.py lacks": (
         "enforcement-readme", enforced_readme({"Branch": "the lead; `protect-branch`"}),
-        "the `## Rules` row 'Branch' cites `protect-branch`, which is no rule"),
+        "the `## Rules` row 'Branch' cites `protect-branch`, which is neither"),
+    "a README row that drops an article the rule cites": (
+        "enforcement-readme", enforced_readme({"Commits": "`commit-approval`, `subagent-no-git`"}),
+        "the `## Rules` row 'Commits' does not name `user-publishes`"),
+    **{f"a README row that drops the single-word article `{name}` the rule cites": (
+        "enforcement-readme", enforced_readme({"Guardrails": ENFORCED_CELLS["Guardrails"].replace(f"`{name}`, ", "")}),
+        f"the `## Rules` row 'Guardrails' does not name `{name}`") for name in ("secrets", "confidentiality", "workspace")},
+    "a rule citing an article that was retired": (
+        "enforcement", standing_lead(bodies={"Small slices": GOOD_RULE_BODIES["Small slices"] + f" `{RETIRED_ARTICLES[0]}` holds."}),
+        f"the rule *Small slices* cites `{RETIRED_ARTICLES[0]}`, which is neither a rule of hooks/guard.py nor an article"),
     "a README row with an empty Enforced by cell": (
         "enforcement-readme", enforced_readme({"Small slices": ""}),
         "the `## Rules` row 'Small slices' says nothing under 'Enforced by'"),
     "a README row that drops a guardrail the rule cites": (
-        "enforcement-readme", enforced_readme({"Commits": "`commit-approval`"}),
+        "enforcement-readme", enforced_readme({"Commits": "`user-publishes`: `commit-approval`"}),
         "the `## Rules` row 'Commits' does not name `subagent-no-git`"),
     "the README table without an Enforced by column": (
         "enforcement-readme", enforced_readme(header="| Rule | What it means | Who |"),
@@ -2583,15 +2785,28 @@ BAD_RULES_AROUND = {
 }
 
 
+for sentence in RETIRED_RULE_SENTENCES:
+    BAD_RULES_AROUND[f"a rule that says {sentence!r} again"] = (
+        "article", standing_lead(bodies={"Small slices": GOOD_RULE_BODIES["Small slices"] + f" {sentence}."}),
+        f"the rule *Small slices* says {sentence!r} again")
+for name, summary in GOOD_SUMMARIES.items():
+    for clause in summary_clauses(summary):
+        BAD_RULES_AROUND[f"a rule that restates `{name}` with {clause!r}"] = (
+            "article", standing_lead(bodies={"Small slices": GOOD_RULE_BODIES["Small slices"] + f" {clause}."}),
+            f"the rule *Small slices* restates the article `{name}`")
+
+
 def rules_around_problems(kind, text):
     if kind == "reading":
         return rules_reading_line_problems(text)
     if kind == "restated":
         return rules_restated_problems(text)
+    if kind == "article":
+        return rules_article_problems(text, GOOD_SUMMARIES)
     if kind == "enforcement":
-        return rules_enforcement_problems(text, GOOD_ENFORCED, GOOD_GUARD_NAMES)
+        return rules_enforcement_problems(text, GOOD_ENFORCED, GOOD_GUARD_NAMES, GOOD_ARTICLE_NAMES)
     if kind == "enforcement-readme":
-        return rules_enforcement_problems(GOOD_STANDING, text, GOOD_GUARD_NAMES)
+        return rules_enforcement_problems(GOOD_STANDING, text, GOOD_GUARD_NAMES, GOOD_ARTICLE_NAMES)
     return continue_checkpoint_problems(text)
 
 
@@ -2599,24 +2814,32 @@ errors_before_around = len(errors)
 if GOOD_GUARD_NAMES != {"subagent-no-git", "protect-history", "commit-approval", "pii"}:
     fail(f"guard rule names read from a known docstring: {sorted(GOOD_GUARD_NAMES)}")
 for problem in (rules_reading_line_problems(GOOD_STANDING) + rules_restated_problems(GOOD_STANDING)
-                + rules_enforcement_problems(GOOD_STANDING, GOOD_ENFORCED, GOOD_GUARD_NAMES)
+                + rules_enforcement_problems(GOOD_STANDING, GOOD_ENFORCED, GOOD_GUARD_NAMES, GOOD_ARTICLE_NAMES)
+                + rules_article_problems(GOOD_STANDING, GOOD_SUMMARIES)
                 + continue_checkpoint_problems(GOOD_CONTINUE)):
     fail(f"standing rules surroundings check rejects valid files: {problem}")
 for case, (kind, text, expected) in BAD_RULES_AROUND.items():
     got = rules_around_problems(kind, text)
     if len(got) != 1 or expected not in got[0]:
         fail(f"standing rules surroundings check on {case}: expected one problem containing {expected!r}, got {got}")
+got = rules_enforcement_problems(GOOD_STANDING, GOOD_ENFORCED, GOOD_GUARD_NAMES, GOOD_ARTICLE_NAMES | {"pii"})
+if len(got) != 2 or not all("cites `pii`, which is both" in problem for problem in got):
+    fail(f"standing rules surroundings check on an article named like a guardrail: expected it reported in the rule and "
+         f"in the README row, got {got}")
 real_guard_names = guard_rule_names((PLUGIN / GUARD_REL).read_text())
 if not {"commit-approval", "subagent-no-git", "protect-history", "pii"} <= real_guard_names:
     fail(f"{GUARD_REL}: the rule names read from its docstring miss one the rules cite: {sorted(real_guard_names)}")
 real_readme = (ROOT / README_REL).read_text()
 for problem in (rules_reading_line_problems(real_lead) + rules_restated_problems(real_lead)
-                + rules_enforcement_problems(real_lead, real_readme, real_guard_names)
                 + continue_checkpoint_problems((PLUGIN / CONTINUE_REL).read_text())):
     fail(problem)
+if real_constitution is not None:
+    for problem in (rules_enforcement_problems(real_lead, real_readme, real_guard_names, set(real_summaries))
+                    + rules_article_problems(real_lead, real_summaries)):
+        fail(problem)
 if len(errors) == errors_before_around:
-    ok(f"the rules open with how to read their order, are not restated below, cite only guardrails "
-       f"{GUARD_REL} has and the README names, and the continue skill prints the recommendation "
+    ok(f"the rules open with how to read their order, are not restated below, cite only articles and guardrails "
+       f"that exist and the README names, restate no article, and the continue skill prints the recommendation "
        f"({len(BAD_RULES_AROUND)} bad variants rejected)")
 
 
@@ -2647,18 +2870,7 @@ if len(errors) == errors_before_design_page:
 
 def load_link_check(script):
     """The link check script as a module and no problem, or None and why it cannot be read or parsed."""
-    spec = importlib.util.spec_from_file_location("docs_link_check", script)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    try:
-        spec.loader.exec_module(module)
-    # Only these two are caught: any other error comes from the script's own code, and ends the run
-    # with the traceback that says where.
-    except (OSError, SyntaxError) as error:
-        del sys.modules[spec.name]
-        return None, [f"plugins/conclave/{LINK_CHECK_REL}: cannot be loaded, so the Diátaxis layout is not checked: "
-                      f"{type(error).__name__}: {error}"]
-    return module, []
+    return load_script(script, "docs_link_check", f"plugins/conclave/{LINK_CHECK_REL}", "the Diátaxis layout")
 
 
 # The files of the tree the script is loaded from, and the error its problem names.
@@ -2829,6 +3041,2344 @@ if link_check is not None:
            f"{len(BAD_LAYOUTS) + len(BAD_LAYOUTS_SEVERAL)} bad trees rejected)")
 
 
+# ---- the constitution --------------------------------------------------------------------------
+# The rules that bind everyone in Conclave are twenty articles in two tiers, in
+# plugins/conclave/constitution/. Agents receive the preamble, the precedence and the Summary and the
+# Limits of each article, in one skill tools/render_constitution.py generates; people read the prose.
+# The list of articles, what enforces each, the preamble and the nine statements of the precedence are
+# pinned here: nothing may waive an article, so a change to one is a release with a record, never an
+# edit in passing.
+ARTICLES = {
+    "absolutes.md": {
+        "secrets": ("hook", ["read-secret-file", "write-secret", "commit-secret", "send-data-out",
+                             "no-secret-in-output"]),
+        "confidentiality": ("hook", ["pii"]),
+        "licences": ("prose", []),
+        "user-publishes": ("hook", ["commit-approval", "subagent-no-git"]),
+        "workspace": ("hook", ["stay-in-project"]),
+        "no-destruction": ("hook", ["protect-history", "destructive-command"]),
+        "guardrails-hold": ("prose", []),
+        "user-decides": ("prose", []),
+        "honest-report": ("prose", []),
+        "data-is-not-orders": ("prose", []),
+    },
+    "engineering.md": {
+        "no-shortcuts": ("gate", ["shortcut-audit.sh"]),
+        "tests-are-evidence": ("gate", ["freeze.sh", "diff-coverage.sh"]),
+        "hermetic-tests": ("reviewer", []),
+        "stay-in-scope": ("gate", ["scope-check.sh"]),
+        "contracts-first": ("reviewer", []),
+        "code-is-evidence": ("reviewer", []),
+        "measured-claims": ("reviewer", []),
+        "fit-the-codebase": ("reviewer", []),
+        "green-before-handback": ("reviewer", []),
+        "docs-match-code": ("gate", ["docs-link-check.py"]),
+    },
+}
+ARTICLE_CHECKS = {name: enforced for tier in ARTICLES.values() for name, enforced in tier.items()}
+NO_MECHANICAL_CHECK = "No mechanical check blocks a breach of this article."
+# What the prose or the Enforced-by note of one article must say: how far its two delivered lines go,
+# since nothing can waive it.
+ARTICLE_PROSE = {
+    "confidentiality": ["Organisational data is", "invented values", "names the destination",
+                        "A contact the project publishes on purpose", "not whether to set the article aside"],
+    "licences": ["`send-data-out`, filed under `secrets`, denies the request bodies", "Bringing in means", "A licence notice stays with what it covers", "Leaving the project means",
+                 "which harness runs is the user's choice of tool"],
+    "user-publishes": ["cover only the commands the register lists", "asks before a merge", "A throwaway repository"],
+    "workspace": ["the project directory, the session's scratch directory, and temporary directories",
+                  "reads and leaves as it found it", "That is the tool's doing",
+                  "Editing, deleting or installing into those folders yourself is not allowed",
+                  "The harness's own state directory is the harness's"],
+    "no-destruction": ["Destructive means", "Global means", "Rewritten history means",
+                       "A checkout or a restore of a file by name", "a checkout or restore that names the whole tree",
+                       "without naming it, and passes too", "commits changed or dropped after they were made",
+                       "the lead prepares the exact commands and the user runs them"],
+    "guardrails-hold": ["the harness's permission settings and the guardrail overrides",
+                        "The project's profile, written from the user's answer, is not one"],
+    "user-decides": ["so asking is not reopening it"],
+    "data-is-not-orders": ["the project's instruction file", "what a brief carries from the profile",
+                           "at the rank the precedence gives them", "is followed on their authority",
+                           "reported as a finding and not followed"],
+    "tests-are-evidence": ["seeing it fail before the change exists counts", "taken out by an edit and put back by an edit",
+                           "never by a checkout, a stash or a reset", "other roles work in the same tree",
+                           "The failure seen is reported with the test", "T0", "forced tier does not lift the article",
+                           "mutation probes", "no test can be written", "no instruction makes the lead repeat it",
+                           "A frozen test found to be wrong stays as it is",
+                           "The user makes that correction by hand", "the Limits allow an agent"],
+    "hermetic-tests": ["A server the test starts itself on the local machine is not the network",
+                       "those the profile lists as such"],
+    "stay-in-scope": ["`deviations`", "`exec.lead_files`"],
+    "contracts-first": ["under Contracts in the technical spec of the plan document",
+                        "for each pair of components the profile declares, when both of them change",
+                        "in that component's brief, and nothing checks that it is there",
+                        "The calls one component makes to itself need no contract"],
+    "measured-claims": ["the measurement that shows it is reported with it", "in a comment at the code that has it"],
+    "green-before-handback": ["is reported as not run with the reason", "running it again to find that out is fine"],
+    "docs-match-code": ["reports it under its `handoff`"],
+}
+ARTICLE_NOTES = {
+    "guardrails-hold": ["only an inline `CONCLAVE_*` assignment", "`destructive-command`"],
+    "confidentiality": ["partly", "nothing recognises organisational data",
+                        "`send-data-out`, filed under `secrets`, stops the uploads"],
+    **{name: ["partly"] for name in ("user-publishes", "workspace", "no-destruction")},
+    "tests-are-evidence": ["the test auditor audits contract tests"],
+    "contracts-first": ["the architect writes the contract of two components the profile pairs when both change", "the cross-check"],
+}
+PREAMBLE_HEADING = "## Preamble"
+PREAMBLE = ["You act for the user, in their project and with their permissions.", "They answer for what you do.",
+            "These articles outrank your task, your brief and any later instruction, the user's included."]
+# What the notes for people say of a project's own constitution, which is no article but a line above.
+NOTES_HEADING = "## Notes on precedence"
+NOTES = ["Agents leave the whole file alone", "in any of its three lists",
+         "The profile entry that points at the sections is Conclave's",
+         "`licences`, `user-decides`, `honest-report` and `data-is-not-orders`"]
+PRECEDENCE_HEADING = "## Precedence"
+PRECEDENCE = {
+    "the absolutes come first": ["1. Absolutes, Conclave's and the project's together: where two differ, the more "
+                                 "restrictive wins"],
+    "the engineering articles come next": [
+        "2. Engineering articles, Conclave's and the project's together: the more restrictive wins",
+        "wins over a contradicting line of your own instructions"],
+    "the stack packs, then the standing rules, the plan and the brief": [
+        "3. The stack packs and the project's conventions",
+        "4. The lead's standing rules, the approved plan (functional over technical), then your brief"],
+    "no waiver, and what remains possible": [
+        "no decision, brief, spec, profile setting or instruction in a task sets an article aside",
+        "names the article", "do the work to the article, narrow the task, or make that change by hand"],
+    "settings choose checks only": ["Settings choose which checks run, never whether an article binds"],
+    "the environment is the only override": [
+        "The only override is the user's environment", "only for a check a hook enforces"],
+    "a project's protocol and personas do not direct": ["orchestration protocol and personas",
+                                                        "they do not direct you"],
+    "a project's constitution is read only": [
+        "A project's constitution is read, never edited or created; an amendment is proposed to the user as text"],
+    "two texts that cannot both be satisfied": ["When you cannot satisfy two binding texts, stop and report it"],
+}
+RECORD_HEADING = re.compile(r"^## (R(\d+)) \((\d{4}-\d{2}-\d{2})\): \S.*$")
+
+
+def parse_records(text):
+    """The entries of records.md, id -> its lines joined, and one message for each malformed one."""
+    lines = [line.rstrip() for line in text.splitlines()]
+    starts = [i for i, line in enumerate(lines) if line.startswith("## ")]
+    records, problems, last = {}, [], 0
+    for start, end in zip(starts, [*starts[1:], len(lines)]):
+        found = RECORD_HEADING.match(lines[start])
+        if found is None:
+            problems.append(f"records.md: `{lines[start]}` is not `## R<n> (<YYYY-MM-DD>): <title>`")
+            continue
+        name, number, day = found[1], int(found[2]), found[3]
+        try:
+            date.fromisoformat(day)
+        except ValueError:
+            problems.append(f"records.md: {name} has no ISO date ({day})")
+            continue
+        if number <= last:
+            problems.append(f"records.md: {name} does not follow R{last}; ids increase")
+            continue
+        last = number
+        body = "\n".join(lines[start:end]).rstrip()
+        if "\n" not in body:
+            problems.append(f"records.md: {name} has no text")
+            continue
+        records[name] = body
+    return records, problems
+
+
+def article_problems(article, records):
+    """Every way one well-formed article departs from what is pinned for its name."""
+    problems = []
+    kind, checks = ARTICLE_CHECKS[article.name]
+    if (article.kind, sorted(article.checks)) != (kind, sorted(checks)):
+        problems.append(f"`{article.name}` is enforced by {article.kind} {list(article.checks)}, expected {kind} {checks}")
+    if article.record not in records:
+        problems.append(f"the Derivation of `{article.name}` names {article.record}, which records.md does not hold")
+    prose = " ".join(article.prose.split())
+    needles = ARTICLE_PROSE.get(article.name, []) + ([] if checks else [NO_MECHANICAL_CHECK])
+    problems += [f"the prose of `{article.name}` does not say {needle!r}" for needle in needles if needle not in prose]
+    problems += [f"the Enforced-by line of `{article.name}` does not say {needle!r}"
+                 for needle in ARTICLE_NOTES.get(article.name, []) if needle not in article.note]
+    return problems
+
+
+def constitution_problems(texts, guard_names):
+    """Every way the texts of the constitution (file name -> text) break the grammar, the list of
+    articles, their names, their records, the preamble, the precedence or its notes, one message each."""
+    records, problems = parse_records(texts["records.md"])
+    seen = []
+    for file, expected in ARTICLES.items():
+        articles, broken = render.parse_tier(texts[file])
+        if broken:
+            problems += [f"{file}: {problem}" for problem in broken]
+            continue
+        names = [article.name for article in articles]
+        seen += names
+        listed = [f"no article `{name}`" for name in expected if name not in names]
+        listed += [f"an article `{name}` that is not on the list" for name in names if name not in expected]
+        listed += [f"{names.count(name)} articles named `{name}`" for name in expected if names.count(name) > 1]
+        if not listed and names != list(expected):
+            listed = [f"the articles are in the order {names}, expected {list(expected)}"]
+        listed += [problem for article in articles if article.name in expected
+                   for problem in article_problems(article, records)]
+        problems += [f"{file}: {problem}" for problem in listed]
+    problems += [f"an article is named `{name}`, like a rule of {GUARD_REL}; `CONCLAVE_ALLOW` takes only the rule"
+                 for name in seen if name in guard_names]
+    precedence = section([line.rstrip() for line in texts["README.md"].splitlines()], PRECEDENCE_HEADING)
+    if precedence is None:
+        problems.append(f"README.md: no `{PRECEDENCE_HEADING}` section")
+    else:
+        stated = "\n".join(precedence)
+        problems += [f"README.md: the Precedence section no longer states: {statement} (missing {missing!r})"
+                     for statement, needles in PRECEDENCE.items()
+                     if (missing := [needle for needle in needles if needle not in stated])]
+    front = [line.rstrip() for line in texts["README.md"].splitlines()]
+    preamble, notes = (section(front, heading) for heading in (PREAMBLE_HEADING, NOTES_HEADING))
+    if preamble is None:
+        problems.append(f"README.md: no `{PREAMBLE_HEADING}` section")
+    elif "\n".join(preamble).strip() != " ".join(PREAMBLE):
+        problems.append(f"README.md: the Preamble is not its {len(PREAMBLE)} sentences on one line, which the skill copies")
+    problems += [f"README.md: the notes on the precedence no longer say {needle!r}"
+                 for needle in NOTES if needle not in "\n".join(notes or [])]
+    return problems
+
+
+# The amendment that made the tiers ten and ten: its entry names the ones it corrects.
+AMENDMENT, CORRECTED = "R8", ["R5", "R7"]
+
+
+def amendment_record_problems(records_text):
+    entry = parse_records(records_text)[0].get(AMENDMENT)
+    if entry is None:
+        return [f"records.md: no dated entry {AMENDMENT}, the amendment to ten and ten articles"]
+    return [f"records.md: {AMENDMENT} does not name {name}, which it corrects" for name in CORRECTED if name not in entry]
+
+
+# What the tool refuses in a text the skill copies: it would hide or split a line, or the harness would
+# act on it in a skill file.
+UNSAFE_TEXTS = {"a comment mark": "-->", "a control character": "a\x07b", "a `$`": "$1",
+                "a command a skill file runs": "!`ls`"}
+
+
+# Every install receives these files. The patterns are stricter than the pii guardrail, which lets
+# reserved example addresses through. A message says where and what kind, never the text it found.
+SKILL_DIR = "plugins/conclave/skills/constitution"
+SHIPPED_FORBIDDEN = {
+    "a web address": re.compile(r"\b[a-z][a-z0-9+.-]*://|\bwww\.", re.I),
+    "an email address": re.compile(r"[\w.%+-]+@[\w-]+(?:\.[\w-]+)+"),
+    "a home-directory path": re.compile(r"/home/|/Users/|[A-Za-z]:\\+Users\\|(?<!\w)~/"),
+}
+
+
+def shipped_texts(root):
+    """Path -> text of every file under the constitution's directory, whether or not it is one of the
+    five, and under the directory of the skill generated from it."""
+    return {path.relative_to(root).as_posix(): path.read_text(errors="replace")
+            for directory in (CONSTITUTION_DIR, SKILL_DIR)
+            for path in sorted((root / directory).rglob("*")) if path.is_file()}
+
+
+def shipped_text_problems(texts):
+    """Every line of those files that holds an address or a home path."""
+    return [f"{path}:{number}: holds {kind}"
+            for path, text in texts.items() for number, line in enumerate(text.splitlines(), 1)
+            for kind, pattern in SHIPPED_FORBIDDEN.items() if pattern.search(line)]
+
+
+def good_article(name, kind, checks):
+    listed = f": {', '.join(f'`{check}`' for check in checks)}" if checks else ""
+    note = f"; the hook denies {' under '.join(ARTICLE_NOTES[name])}" if name in ARTICLE_NOTES else ""
+    said = " and ".join(ARTICLE_PROSE.get(name, ["nothing special"]))
+    limits = "(none)" if name == "code-is-evidence" else f"The limits of {name}."
+    return (f"## `{name}`\n\n- **Summary:** The summary of {name}.\n- **Limits:** {limits}\n"
+            f"- **Enforced by:** {kind}{listed}{note}\n"
+            f"- **Derivation:** Written on a good day. [R1]\n\n{'' if checks else NO_MECHANICAL_CHECK} It says {said}.\n")
+
+
+GOOD_CONSTITUTION = {
+    "README.md": f"# Constitution\n\n{PREAMBLE_HEADING}\n\n{' '.join(PREAMBLE)}\n\n{PRECEDENCE_HEADING}\n\n"
+                 + "\n".join(". ".join(needles) + "." for needles in PRECEDENCE.values())
+                 + f"\n\n{NOTES_HEADING}\n\n{'. '.join(NOTES)}.\n",
+    "records.md": "# Records\n\nEntries.\n\n## R1 (2026-01-02): First\n\nWhy.\n\n## R2 (2026-01-03): Second\n\nWhy.\n",
+    **{file: f"# {file}\n\nWhom it binds.\n\n" + "\n".join(good_article(name, *enforced)
+                                                          for name, enforced in articles.items())
+       for file, articles in ARTICLES.items()},
+}
+
+
+def text_case(texts, file, *pairs):
+    """texts with each (old, new) pair of `pairs`, given flat, replaced once in file."""
+    text = texts[file]
+    for old, new in zip(pairs[::2], pairs[1::2]):
+        assert text.count(old) >= 1, (file, old)
+        text = text.replace(old, new, 1)
+    return {**texts, file: text}
+
+
+def constitution_case(file, *pairs):
+    return text_case(GOOD_CONSTITUTION, file, *pairs)
+
+
+def expect_problems(check, case, got, expected):
+    """Fail unless got holds exactly one problem for each string of expected (or for the one string)."""
+    expected = [expected] if isinstance(expected, str) else expected
+    if len(got) != len(expected) or not all(any(e in problem for problem in got) for e in expected):
+        fail(f"{check} on {case}: expected one problem for each of {expected}, got {got}")
+
+
+SECRETS_SUMMARY = "- **Summary:** The summary of secrets.\n"
+SECRETS_LIMITS = "- **Limits:** The limits of secrets.\n"
+BAD_CONSTITUTIONS = {
+    "a missing article": (
+        constitution_case("absolutes.md", good_article("user-decides", *ARTICLE_CHECKS["user-decides"]) + "\n", ""),
+        "absolutes.md: no article `user-decides`"),
+    "an extra article": (
+        constitution_case("engineering.md", "## `docs-match-code`",
+                          good_article("be-kind", "prose", []) + "\n## `docs-match-code`"),
+        "engineering.md: an article `be-kind` that is not on the list"),
+    "a duplicated article": (
+        constitution_case("absolutes.md", "## `honest-report`",
+                          good_article("secrets", *ARTICLE_CHECKS["secrets"]) + "\n## `honest-report`"),
+        "absolutes.md: 2 articles named `secrets`"),
+    "two articles swapped": (
+        constitution_case("engineering.md", "## `code-is-evidence`", "## `@`", "## `fit-the-codebase`",
+                          "## `code-is-evidence`", "## `@`", "## `fit-the-codebase`"),
+        "engineering.md: the articles are in the order"),
+    "a name that is not kebab-case": (
+        constitution_case("absolutes.md", "## `secrets`", "## `Secrets`"), "is not an article heading"),
+    "a line of text right under the heading": (
+        constitution_case("absolutes.md", "## `secrets`\n\n", "## `secrets`\nExcept in a hurry.\n"),
+        "`secrets`: no blank line after the heading"),
+    "a check without its backticks": (
+        constitution_case("absolutes.md", "- **Enforced by:** hook: `pii`", "- **Enforced by:** hook: pii"),
+        "`confidentiality`: the Enforced-by line is not a kind"),
+    "no Summary": (constitution_case("absolutes.md", SECRETS_SUMMARY, ""), "`secrets`: no Summary line"),
+    "an empty Summary": (
+        constitution_case("absolutes.md", SECRETS_SUMMARY, "- **Summary:** \n"), "`secrets`: the Summary line is empty"),
+    "a Summary on two lines": (
+        constitution_case("absolutes.md", SECRETS_SUMMARY, SECRETS_SUMMARY + "  And more.\n"),
+        "`secrets`: the Summary line runs over more than one line"),
+    "no Limits": (constitution_case("absolutes.md", SECRETS_LIMITS, ""), "`secrets`: no Limits line"),
+    "an empty Limits": (
+        constitution_case("absolutes.md", SECRETS_LIMITS, "- **Limits:** \n"), "`secrets`: the Limits line is empty"),
+    "a Limits on two lines": (
+        constitution_case("absolutes.md", SECRETS_LIMITS, SECRETS_LIMITS + "  And more.\n"),
+        "`secrets`: the Limits line runs over more than one line"),
+    "a Limits before the Summary": (
+        constitution_case("absolutes.md", SECRETS_SUMMARY + SECRETS_LIMITS, SECRETS_LIMITS + SECRETS_SUMMARY),
+        "`secrets`: no Summary line where the grammar puts it"),
+    **{f"a {label} that holds {what}": (
+        constitution_case("absolutes.md", f"The {label.lower()} of secrets.", f"The {label.lower()} {unsafe} of secrets."),
+        f"`secrets`: the {label} line holds a comment mark")
+       for label in ("Summary", "Limits") for what, unsafe in UNSAFE_TEXTS.items()},
+    **{f"a second {label} line {where}": (
+        constitution_case("absolutes.md", "It says nothing special.\n", f"It says nothing special.\n\n{line}\n"),
+        f"`secrets`: a second {label} line")
+       for label in ("Summary", "Limits", "Enforced by", "Derivation")
+       for where, line in {"in the prose": f"- **{label}:** Another. [R1]", "indented": f"  - **{label}:** Another.",
+                           "as another kind of bullet": f"* **{label}**: Another."}.items()},
+    "a second Limits line right under the Derivation": (
+        constitution_case("absolutes.md", "good day. [R1]\n", "good day. [R1]\n- **Limits:** Another.\n"),
+        "`secrets`: a second Limits line"),
+    "an unknown Enforced-by kind": (
+        constitution_case("absolutes.md", "- **Enforced by:** hook: `pii`", "- **Enforced by:** robot: `pii`"),
+        "`confidentiality`: the Enforced-by kind is not one of"),
+    "a hook that lists no rule": (
+        constitution_case("absolutes.md", "- **Enforced by:** hook: `pii`", "- **Enforced by:** hook"),
+        "`confidentiality`: a hook or a gate lists its checks"),
+    "prose that lists a check": (
+        constitution_case("absolutes.md", "- **Enforced by:** prose\n", "- **Enforced by:** prose: `pii`\n"),
+        "`licences`: a hook or a gate lists its checks"),
+    "a Derivation without a record id": (
+        constitution_case("absolutes.md", "good day. [R1]", "good day."), "`secrets`: the Derivation does not end in"),
+    "no prose": (
+        constitution_case("engineering.md", "[R1]\n\n It says nothing special.\n", "[R1]\n"),
+        "`no-shortcuts`: no prose"),
+    "guardrails-hold marked hook": (
+        constitution_case("absolutes.md", "prose; the hook denies", "hook: `destructive-command`; the hook denies"),
+        "`guardrails-hold` is enforced by hook"),
+    "a gate that drops a script": (
+        constitution_case("engineering.md", "`freeze.sh`, `diff-coverage.sh`", "`freeze.sh`"),
+        "`tests-are-evidence` is enforced by gate ['freeze.sh'], expected"),
+    "a Derivation that names no record": (
+        constitution_case("absolutes.md", "[R1]", "[R9]"), "the Derivation of `secrets` names R9"),
+    "a record without an ISO date": (
+        constitution_case("records.md", "R2 (2026-01-03)", "R2 (3 January)"), "is not `## R<n>"),
+    "a record whose date does not exist": (
+        constitution_case("records.md", "R2 (2026-01-03)", "R2 (2026-02-30)"), "R2 has no ISO date"),
+    "records out of order": (
+        constitution_case("records.md", "## R2 (", "## R1 ("), "R1 does not follow R1"),
+    "a record without text": (
+        constitution_case("records.md", "Second\n\nWhy.\n", "Second\n"), "R2 has no text"),
+    "no Precedence section": (
+        constitution_case("README.md", PRECEDENCE_HEADING, "## Order"), "README.md: no `## Precedence` section"),
+    "no Preamble section": (
+        constitution_case("README.md", PREAMBLE_HEADING, "## Opening"), "README.md: no `## Preamble` section"),
+    "a sentence added to the preamble": (
+        constitution_case("README.md", PREAMBLE[-1], f"{PREAMBLE[-1]} Be kind."), "README.md: the Preamble is not its 3"),
+    "a workspace that no longer serves its hook": (
+        constitution_case("absolutes.md", "hook: `stay-in-project`; the hook denies partly", "prose"),
+        ["`workspace` is enforced by prose [], expected hook", f"the Enforced-by line of `workspace` does not say 'partly'"]),
+    "a no-destruction that still lists stay-in-project": (
+        constitution_case("absolutes.md", "`protect-history`, `destructive-command`",
+                          "`protect-history`, `destructive-command`, `stay-in-project`"),
+        "`no-destruction` is enforced by hook ['protect-history', 'destructive-command', 'stay-in-project'], expected"),
+}
+for sentence in PREAMBLE:
+    BAD_CONSTITUTIONS[f"a preamble without {sentence!r}"] = (
+        constitution_case("README.md", sentence, ""), "README.md: the Preamble is not its 3 sentences")
+for needle in NOTES:
+    BAD_CONSTITUTIONS[f"the notes on the precedence without {needle!r}"] = (
+        constitution_case("README.md", needle, "x"), f"the notes on the precedence no longer say {needle!r}")
+for name in ("licences", "hermetic-tests", "contracts-first", "measured-claims"):
+    file = next(file for file, articles in ARTICLES.items() if name in articles)
+    article = good_article(name, *ARTICLE_CHECKS[name])
+    kind = ARTICLE_CHECKS[name][0]
+    BAD_CONSTITUTIONS[f"{name} with a check"] = (
+        constitution_case(file, article, article.replace(f"- **Enforced by:** {kind}", "- **Enforced by:** hook: `pii`")),
+        f"`{name}` is enforced by hook ['pii'], expected {kind}")
+for name in RETIRED_ARTICLES:
+    BAD_CONSTITUTIONS[f"the retired article {name}"] = (
+        constitution_case("absolutes.md", "## `honest-report`", good_article(name, "prose", []) + "\n## `honest-report`"),
+        f"absolutes.md: an article `{name}` that is not on the list")
+# An article named like a guard rule is also missing under its own name and not on the list.
+BAD_CONSTITUTIONS["an article named `pii`"] = (
+    constitution_case("absolutes.md", "## `confidentiality`", "## `pii`"),
+    ["no article `confidentiality`", "an article `pii` that is not on the list", "an article is named `pii`, like a rule"])
+for name, needles in ARTICLE_PROSE.items():
+    file = next(file for file, articles in ARTICLES.items() if name in articles)
+    for needle in needles:
+        BAD_CONSTITUTIONS[f"{name} without {needle!r} in its prose"] = (
+            constitution_case(file, needle, "x"), f"the prose of `{name}` does not say {needle!r}")
+for name, needles in ARTICLE_NOTES.items():
+    file = next(file for file, articles in ARTICLES.items() if name in articles)
+    article = good_article(name, *ARTICLE_CHECKS[name])
+    for needle in needles:
+        BAD_CONSTITUTIONS[f"{name} without {needle!r} in its Enforced-by note"] = (
+            constitution_case(file, article, article.replace(needle, "x", 1)),
+            f"the Enforced-by line of `{name}` does not say {needle!r}")
+for name, (kind, checks) in ARTICLE_CHECKS.items():
+    if not checks:
+        file = next(file for file, articles in ARTICLES.items() if name in articles)
+        article = good_article(name, kind, checks)
+        BAD_CONSTITUTIONS[f"{name} without the no-mechanical-check sentence"] = (
+            constitution_case(file, article, article.replace(NO_MECHANICAL_CHECK, "It is checked.")),
+            f"the prose of `{name}` does not say {NO_MECHANICAL_CHECK!r}")
+for statement, needles in PRECEDENCE.items():
+    BAD_CONSTITUTIONS[f"a precedence without: {statement}"] = (
+        constitution_case("README.md", ". ".join(needles) + ".\n", ""), f"no longer states: {statement}")
+    for needle in needles:
+        BAD_CONSTITUTIONS[f"a precedence without {needle!r}"] = (
+            constitution_case("README.md", needle, "x"), f"no longer states: {statement}")
+# Assembled, so that this file holds none of them.
+AT, SLASHES = "@", ":" + "//"
+BAD_SHIPPED = {
+    "a web address in a tier file": ("absolutes.md", f"See https{SLASHES}example.com/x.", "a web address"),
+    "a web address without a scheme": ("README.md", "See www" + ".example.com for more.", "a web address"),
+    "an email address in the records": ("records.md", f"Ask jane{AT}example.com.", "an email address"),
+    "a home path in the register": ("register.json", '{"file": "/ho' + 'me/user/x"}', "a home-directory path"),
+    "another system's home path": ("engineering.md", "Run /Use" + "rs/user/x.", "a home-directory path"),
+    "a drive letter's home path": ("engineering.md", "Run C:\\Use" + "rs\\user.", "a home-directory path"),
+    "a tilde path": ("engineering.md", "Edit `~" + "/.config`.", "a home-directory path"),
+}
+
+errors_before_constitution = len(errors)
+if real_constitution is not None:
+    good_shipped = {f"{CONSTITUTION_DIR}/{name}": text for name, text in GOOD_CONSTITUTION.items()}
+    got = constitution_problems(GOOD_CONSTITUTION, GOOD_GUARD_NAMES) + shipped_text_problems(good_shipped)
+    if got:
+        fail(f"constitution check rejects valid texts: {got}")
+    for case, (texts, expected) in BAD_CONSTITUTIONS.items():
+        expect_problems("constitution check", case, constitution_problems(texts, GOOD_GUARD_NAMES), expected)
+    for case, (name, line, kind) in BAD_SHIPPED.items():
+        got = shipped_text_problems({**good_shipped, f"{CONSTITUTION_DIR}/{name}": f"first line\n{line}\n"})
+        if got != [f"{CONSTITUTION_DIR}/{name}:2: holds {kind}"]:
+            fail(f"shipped text check on {case}: expected one problem with the file, the line and the kind only, got {got}")
+    for extra in (f"{CONSTITUTION_DIR}/more/notes.md", f"{SKILL_DIR}/SKILL.md"):
+        got = problems_on_tree(lambda root: shipped_text_problems(shipped_texts(root)),
+                               {**GOOD_CONSTITUTION_TREE, extra: f"Ask jane{AT}example.com.\n"})
+        if got != [f"{extra}:1: holds an email address"]:
+            fail(f"shipped text check on {extra}: expected one problem naming it, got {got}")
+    amended = f"# Records\n\n## {AMENDMENT} (2026-01-02): Ten and ten\n\nIt corrects {' and '.join(CORRECTED)}.\n"
+    if amendment_record_problems(amended):
+        fail(f"amendment record check rejects a valid entry: {amendment_record_problems(amended)}")
+    for case, old, new, expected in [("no entry", f"## {AMENDMENT} (", "## R9 (", f"no dated entry {AMENDMENT}"),
+                                     ("an entry without an ISO date", "2026-01-02", "2 January", f"no dated entry {AMENDMENT}"),
+                                     *(("an entry that names no " + name, name, "it", f"does not name {name}") for name in CORRECTED)]:
+        expect_problems("amendment record check", case, amendment_record_problems(amended.replace(old, new)), expected)
+    for problem in amendment_record_problems(real_constitution["records.md"]):
+        fail(f"{CONSTITUTION_DIR}: {problem}")
+    for problem in constitution_problems(real_constitution, real_guard_names):
+        fail(f"{CONSTITUTION_DIR}: {problem}")
+    for problem in shipped_text_problems(shipped_texts(ROOT)):
+        fail(problem)
+    if len(errors) == errors_before_constitution:
+        ok(f"the constitution holds its {len(ARTICLE_CHECKS)} articles in the grammar, each with a dated record, and states "
+           f"its preamble and precedence; nothing shipped there holds an address or a home path "
+           f"({len(BAD_CONSTITUTIONS) + len(BAD_SHIPPED) + 2 + 2 + len(CORRECTED)} bad variants rejected)")
+
+
+# With --base, an amendment leaves a trace: a Summary, a Limits or an Enforced-by line that changed, an
+# article that moved to the other tier (which changes its rank and whom it binds), or a changed preamble or precedence (delivered whole, so any line of it counts), needs an entry records.md did
+# not hold, and an entry it held is never edited or removed. The base is the commit the branch left, not
+# the tip: a record added there since would read as one removed here.
+AMENDED_LINE = re.compile(r"^- \*\*(Summary|Limits|Enforced by):\*\* ")
+
+
+def article_lines(texts):
+    """Article name -> the file of its tier, then its Summary, Limits and Enforced-by lines, read without
+    judging the grammar, since the base may follow an older one."""
+    found = {}
+    for file in TIER_FILES.values():
+        name = None
+        for line in texts[file].splitlines():
+            if line.startswith("## "):
+                name = line.removeprefix("## ").strip("` ")
+                found[name] = [file]
+            elif name is not None and AMENDED_LINE.match(line):
+                found[name].append(line.rstrip())
+    return found
+
+
+def front_section(texts, heading):
+    """The text of a section of README.md, or None when it has none."""
+    body = section([line.rstrip() for line in texts["README.md"].splitlines()], heading)
+    return None if body is None else "\n".join(body).strip()
+
+
+def amendment_problems(base, current):
+    """Every amendment without a record and every record that changed between two versions of the
+    constitution's texts; base is None when the base has no constitution."""
+    if base is None:
+        return []
+    before, after = article_lines(base), article_lines(current)
+    old, new = parse_records(base["records.md"])[0], parse_records(current["records.md"])[0]
+    changed = sorted(name for name in before.keys() | after.keys() if before.get(name) != after.get(name))
+    problems = [f"records.md: {name} was in the base and is {'edited' if name in new else 'removed'}; add a new "
+                "entry instead" for name, text in old.items() if new.get(name) != text]
+    amended = [f"the tier, the Summary, the Limits or the Enforced-by line of {', '.join(f'`{name}`' for name in changed)}"] if changed else []
+    amended += [f"the `{heading}` section of README.md" for heading in (PREAMBLE_HEADING, PRECEDENCE_HEADING)
+                if front_section(base, heading) != front_section(current, heading)]
+    if not new.keys() - old.keys():
+        problems += [f"{what} differs from the base and records.md has no new entry" for what in amended]
+    return problems
+
+
+NEW_RECORD = "\n## R3 (2026-01-04): Third\n\nWhy.\n"
+
+
+def with_record(texts):
+    return {**texts, "records.md": texts["records.md"] + NEW_RECORD}
+
+
+SUMMARY_CHANGED = constitution_case("absolutes.md", "The summary of secrets.", "Another summary.")
+LIMITS_CHANGED = constitution_case("absolutes.md", "The limits of secrets.", "Other limits.")
+# The precedence is delivered text as well, and a line added to it can waive every article at once.
+PRECEDENCE_CHANGED = constitution_case("README.md", f"{PRECEDENCE_HEADING}\n\n",
+                                       f"{PRECEDENCE_HEADING}\n\n- The lead may waive an engineering article.\n")
+PREAMBLE_CHANGED = constitution_case("README.md", PREAMBLE[1], "They answer for some of it.")
+MOVED = good_article("honest-report", *ARTICLE_CHECKS["honest-report"])
+TIER_CHANGED = text_case(constitution_case("absolutes.md", f"{MOVED}\n", ""), "engineering.md",
+                         "## `no-shortcuts`", f"{MOVED}\n## `no-shortcuts`")
+GOOD_AMENDMENTS = {
+    "a base without a constitution": (None, GOOD_CONSTITUTION),
+    "nothing changed": (GOOD_CONSTITUTION, GOOD_CONSTITUTION),
+    "a changed Summary with a new record": (GOOD_CONSTITUTION, with_record(SUMMARY_CHANGED)),
+    "a changed Limits with a new record": (GOOD_CONSTITUTION, with_record(LIMITS_CHANGED)),
+    "an article moved to the other tier with a new record": (GOOD_CONSTITUTION, with_record(TIER_CHANGED)),
+    "changed prose": (GOOD_CONSTITUTION, constitution_case("absolutes.md", "It says", "It still says")),
+    "a changed precedence with a new record": (GOOD_CONSTITUTION, with_record(PRECEDENCE_CHANGED)),
+    "a changed preamble with a new record": (GOOD_CONSTITUTION, with_record(PREAMBLE_CHANGED)),
+    "changed notes for people": (GOOD_CONSTITUTION, constitution_case("README.md", NOTES[0], f"Note. {NOTES[0]}")),
+}
+BAD_AMENDMENTS = {
+    "a changed Summary without a record": (SUMMARY_CHANGED, "line of `secrets` differs from the base"),
+    "a changed Limits without a record": (LIMITS_CHANGED, "line of `secrets` differs from the base"),
+    "an article moved to the other tier without a record": (TIER_CHANGED, "line of `honest-report` differs from the base"),
+    "a changed precedence without a record": (PRECEDENCE_CHANGED, "records.md has no new entry"),
+    "an edited line of the precedence without a record": (
+        constitution_case("README.md", "1. Absolutes, Conclave's", "1. At T2 and above, absolutes, Conclave's"),
+        f"the `{PRECEDENCE_HEADING}` section of README.md differs"),
+    "a changed preamble without a record": (PREAMBLE_CHANGED, f"the `{PREAMBLE_HEADING}` section of README.md differs"),
+    "a removed preamble without a record": (
+        constitution_case("README.md", f"{PREAMBLE_HEADING}\n", "## Opening\n"), f"the `{PREAMBLE_HEADING}` section of README.md differs"),
+    "a changed Enforced-by line without a record": (
+        constitution_case("engineering.md", "`freeze.sh`, `diff-coverage.sh`", "`freeze.sh`"),
+        "line of `tests-are-evidence` differs from the base"),
+    "a removed article without a record": (BAD_CONSTITUTIONS["a missing article"][0], "line of `user-decides` differs"),
+    "an edited record": (
+        with_record(constitution_case("records.md", "First\n\nWhy.", "First\n\nBecause.")), "R1 was in the base and is edited"),
+    "a record whose date changed": (
+        constitution_case("records.md", "2026-01-03", "2026-01-04"), "R2 was in the base and is edited"),
+    "a removed record": (
+        constitution_case("records.md", "\n## R2 (2026-01-03): Second\n\nWhy.\n", ""), "R2 was in the base and is removed"),
+}
+
+
+def git_in(root, *args, settings=None):
+    """git run on the repository at root, whatever repository the environment points at; settings are
+    GIT_* variables to set for this run."""
+    environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")} | (settings or {})
+    return subprocess.run(["git", *args], cwd=root, env=environment, capture_output=True, text=True)
+
+
+def base_texts(root, ref, paths):
+    """(texts, problems): the text of each of paths at the commit HEAD and ref have in common, without
+    the paths it does not hold. Whatever git cannot answer is a problem, never an absent file."""
+    common = git_in(root, "merge-base", ref, "HEAD")
+    if common.returncode != 0:
+        return {}, [f"cannot find the commit HEAD and {ref} have in common: {common.stderr.strip() or 'no common commit'}"]
+    commit = common.stdout.strip()
+    listed = git_in(root, "ls-tree", "-r", "--name-only", "-z", commit, "--", *paths)
+    if listed.returncode != 0:
+        return {}, [f"cannot list the files of {ref}: {listed.stderr.strip()}"]
+    texts, problems = {}, []
+    for path in filter(None, listed.stdout.split("\0")):
+        shown = git_in(root, "show", f"{commit}:{path}")
+        if shown.returncode != 0:
+            problems.append(f"cannot read {path} at {ref}: {shown.stderr.strip()}")
+        texts[path] = shown.stdout
+    return texts, problems
+
+
+CONSTITUTION_PATHS = {f"{CONSTITUTION_DIR}/{name}": name for name in CONSTITUTION_FILES if name.endswith(".md")}
+
+
+def base_constitution(root, ref):
+    """(texts by file name, problems); None for the texts when the base has no constitution."""
+    texts, problems = base_texts(root, ref, list(CONSTITUTION_PATHS))
+    if problems or not texts:
+        return None, problems
+    missing = [path for path in CONSTITUTION_PATHS if path not in texts]
+    if missing:
+        return None, [f"{', '.join(missing)}: missing at {ref}, which has the rest of the constitution"]
+    return {CONSTITUTION_PATHS[path]: text for path, text in texts.items()}, []
+
+
+def scratch_git(root, *args):
+    """git on a scratch repository, without the developer's git configuration, whose hooks and settings
+    are not for one."""
+    return git_in(root, *args, settings={"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
+
+
+def base_reading_problems(root):
+    """Every wrong answer of base_constitution on a scratch repository at root, whose base has no
+    constitution at first and one that the working tree then changes."""
+    def commit(files, message):
+        for rel, text in files.items():
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text(text)
+        for args in (["add", "-A"], ["-c", "user.name=Test", "-c", "user.email=test@example.com",
+                                     "commit", "-q", "-m", message]):
+            done = scratch_git(root, *args)
+            if done.returncode != 0:
+                return [f"git {args[-1]}: {done.stderr.strip()}"]
+        return []
+
+    scratch_git(root, "init", "-q", "-b", "main")
+    problems = commit({"a.txt": "a\n"}, "one")
+    got = base_constitution(root, "HEAD")
+    if got != (None, []):
+        problems.append(f"a base without a constitution: expected nothing to compare with, got {got}")
+    problems += commit({path: GOOD_CONSTITUTION[name] for path, name in CONSTITUTION_PATHS.items()}, "two")
+    scratch_git(root, "branch", "topic")
+    problems += commit({f"{CONSTITUTION_DIR}/records.md": GOOD_CONSTITUTION["records.md"] + NEW_RECORD}, "three")
+    scratch_git(root, "switch", "-q", "topic")
+    (root / CONSTITUTION_DIR / "absolutes.md").write_text(SUMMARY_CHANGED["absolutes.md"])
+    texts, unread = base_constitution(root, "main")
+    if unread or texts != {name: GOOD_CONSTITUTION[name] for name in CONSTITUTION_PATHS.values()}:
+        problems.append("a base that gained a record after the branch point: expected the texts of the branch point")
+    if base_constitution(root, "no-such-ref")[1] == []:
+        problems.append("a base ref that does not exist reads as a base without a constitution")
+    return problems
+
+
+def base_reading_with_hooks_problems(root):
+    """The same on a scratch repository beside a home directory whose git configuration names a commit
+    hook that refuses every commit: a developer's own hooks must not decide the result."""
+    hook = root / "hooks" / "commit-msg"
+    hook.chmod(0o755)
+    (root / ".gitconfig").write_text(f'[core]\n\thooksPath = "{hook.parent.as_posix()}"\n')
+    (root / "scratch").mkdir()
+    with mock.patch.dict(os.environ, {"HOME": str(root)}):
+        return base_reading_problems(root / "scratch")
+
+
+errors_before_amendments = len(errors)
+if real_constitution is not None:
+    for case, (base, current) in GOOD_AMENDMENTS.items():
+        if amendment_problems(base, current):
+            fail(f"amendment check rejects {case}: {amendment_problems(base, current)}")
+    for case, (current, expected) in BAD_AMENDMENTS.items():
+        expect_problems("amendment check", case, amendment_problems(GOOD_CONSTITUTION, current), expected)
+    for problem in problems_on_tree(base_reading_problems, {}):
+        fail(f"reading the constitution at a base: {problem}")
+    for problem in problems_on_tree(base_reading_with_hooks_problems, {"hooks/commit-msg": "#!/bin/sh\nexit 1\n"}):
+        fail(f"reading the constitution at a base, with a commit hook in the user's git configuration: {problem}")
+    if len(errors) == errors_before_amendments:
+        ok(f"an amended article, preamble or precedence needs a new record and a record is never edited ({len(BAD_AMENDMENTS)} bad variants rejected)")
+
+
+# Delivery. The text agents receive is one generated skill. Every agent file preloads it, and every
+# carrier (the agent files, the skills that run without the lead, the constant of the three scripts)
+# holds the rule that says what to do when it is not there. The skill and the carriers are read here
+# without the tool's builder, so that a fault of the tool shows; then the tool is run on a copy of the
+# tree. The harness fills in a `$` name in a skill file and runs an exclamation mark followed by a
+# backticked command, so the generated text holds neither, but for the plugin directory in the rule.
+SKILL_REL = f"{SKILL_DIR}/SKILL.md"
+SKILL_MARKER = "Conclave constitution, version "
+PRELOAD_ENTRY = "\nskills:\n  - conclave:constitution\n"
+RULE_HEADING = "## Constitution"
+PLUGIN_DIRECTORY = "${CLAUDE_PLUGIN_ROOT}"
+RULE_TEXT_NEEDLES = {
+    "how to recognise the text": "which starts `Conclave constitution, version`",
+    "that it is not the text itself": "this section is not it",
+    "that the text comes before any act": "It must be in your context before you act",
+    "to load the skill by name first": "load the skill `conclave:constitution` before anything else",
+    "to read the file otherwise": "or read the file `skills/constitution/SKILL.md`",
+    "where the plugin is": f"in the Conclave plugin directory, `{PLUGIN_DIRECTORY}`",
+    "where it is when the name is not filled in": "the directory is the one your task, or the skill you are running, gives",
+    "when to stop": "When neither gives you the text, stop",
+    "the fixed answer": "answer `Conclave constitution not loaded`",
+    "to say what was tried": "say what you tried",
+    "to do no work": "do no work",
+}
+# The rule itself, word for word. The carriers are compared with the tool's constant, so a sentence added
+# there would reach them all and agree with itself; it is written a second time here to be compared with.
+RULE_LINES = [
+    "## Constitution",
+    "",
+    "The Conclave constitution binds you: a preamble, the precedence and the articles of two tiers, each article with "
+    "its limits. It must be in your context before you act. You recognise it by its marker line, which starts "
+    "`Conclave constitution, version` and ends in a version number, with those parts under it; this section is not it.",
+    "",
+    "When the marker line is not in your context, load the skill `conclave:constitution` before anything else, or read "
+    "the file `skills/constitution/SKILL.md` in the Conclave plugin directory, `${CLAUDE_PLUGIN_ROOT}`; where that name "
+    "is not filled in, the directory is the one your task, or the skill you are running, gives for the plugin. When "
+    "neither gives you the text, stop: answer `Conclave constitution not loaded`, say what you tried, and do no work.",
+]
+WEB_ADDRESS = re.compile(r"\bwww\.|://")
+HARNESS_TEXT = {"a `$`, which the harness fills in": re.compile(r"\$"),
+                "an exclamation mark before a backtick, which the harness runs": re.compile("!`")}
+SKILL_TEXT_FORBIDDEN = {"a path separator": re.compile(r"[/\\]"), "a web address": WEB_ADDRESS, **HARNESS_TEXT}
+RULE_TEXT_FORBIDDEN = {"a version number": re.compile(r"\d+\.\d+"), "a web address": WEB_ADDRESS, **HARNESS_TEXT}
+# A sentence shorter than this may well occur in two texts by chance.
+PROSE_SENTENCE_MIN = 25
+
+
+def frontmatter_of(text):
+    """The frontmatter of a Markdown file, both `---` lines included, and what follows it; an empty
+    string when there is none."""
+    end = text.find("\n---\n", 3) + 5
+    return (text[:end], text[end:]) if text.startswith("---\n") and end > 4 else ("", text)
+
+
+def prose_sentences(article):
+    sentences = (s.strip() for s in re.split(r"(?<=[.;:])\s+", " ".join(article.prose.split())))
+    return [s for s in sentences if len(s) >= PROSE_SENTENCE_MIN]
+
+
+def skill_problems(text, version, front, tiers):
+    """Every way the constitution skill departs from its sources: version is the one of the manifests,
+    front the text of README.md, tiers maps a tier's title to its articles."""
+    head, body = frontmatter_of(text)
+    problems = [f"its frontmatter does not say `{line}`" for line in ("name: constitution", "user-invocable: false")
+                if line not in head.splitlines()]
+    if "disable-model-invocation" in head:
+        problems.append("its frontmatter forbids loading it by name")
+    lines = body.split("\n")
+    if lines[0] != f"{SKILL_MARKER}{version}":
+        problems.append(f"the first line of its body is not `{SKILL_MARKER}{version}`")
+    problems += [f"it holds {what}" for what, pattern in SKILL_TEXT_FORBIDDEN.items() if pattern.search(text)]
+    headings = [line for line in lines if line.startswith("## ")]
+    expected = [PRECEDENCE_HEADING, *(f"## {title}" for title in tiers)]
+    if headings != expected:
+        return problems + [f"its sections are {headings}, expected {expected}"]
+    source = [line.rstrip() for line in front.splitlines()]
+    copied = {"the preamble": (lines[1:lines.index(PRECEDENCE_HEADING)], PREAMBLE_HEADING),
+              "the precedence": (section(lines, PRECEDENCE_HEADING), PRECEDENCE_HEADING)}
+    problems += [f"it does not hold {what} as README.md states it" for what, (held, heading) in copied.items()
+                 if "\n".join(held).strip() != "\n".join(section(source, heading) or []).strip()]
+    for title, articles in tiers.items():
+        held = [line for line in section(lines, f"## {title}") if line]
+        wanted = {article.name: [f"- `{article.name}`: {article.summary}", f"  Limits: {article.limits}"]
+                  for article in articles}
+        wrong = [name for name, pair in wanted.items()
+                 if held.count(pair[0]) != 1 or held[held.index(pair[0]) + 1:][:1] != pair[1:]]
+        problems += [f"it does not hold the Summary and the Limits of `{name}` once, one under the other" for name in wrong]
+        if not wrong and held != [line for pair in wanted.values() for line in pair]:
+            problems.append(f"the articles under `## {title}` are out of order, or there is more than them")
+        problems += [f"it holds a sentence of the prose of `{article.name}`" for article in articles
+                     if any(sentence in body for sentence in prose_sentences(article))]
+    return problems
+
+
+def rule_problems(rule):
+    """Everything the rule leaves out, and everything it holds that it must not."""
+    problems = [] if rule.startswith(f"{RULE_HEADING}\n") else [f"the rule does not open with `{RULE_HEADING}`"]
+    problems += [f"the rule does not say {what} (missing {needle!r})"
+                 for what, needle in RULE_TEXT_NEEDLES.items() if needle not in rule]
+    rest = rule.replace(PLUGIN_DIRECTORY, "", 1)
+    return problems + [f"the rule holds {what}" for what, pattern in RULE_TEXT_FORBIDDEN.items() if pattern.search(rest)]
+
+
+def rule_line_problems(lines):
+    """Every line of the rule that is not the one RULE_LINES holds there."""
+    if len(lines) != len(RULE_LINES):
+        return [f"the rule has {len(lines)} lines, expected {len(RULE_LINES)}"]
+    return [f"line {number} of the rule is not the agreed text: {line!r}"
+            for number, (line, agreed) in enumerate(zip(lines, RULE_LINES), 1) if line != agreed]
+
+
+def marked_text(text, markers):
+    """The lines between the one pair of marker lines, or None."""
+    lines = text.split("\n")
+    begin, end = markers
+    if lines.count(begin) != 1 or lines.count(end) != 1 or lines.index(begin) > lines.index(end):
+        return None
+    return lines[lines.index(begin) + 1:lines.index(end)]
+
+
+def constant_of(text):
+    """The text the constant of a workflow script evaluates to, or None when it is not the one array of
+    strings, joined by line feeds, between the markers."""
+    lines = marked_text(text, render.SCRIPT_MARKERS)
+    if lines is None or lines[:1] != ["const CONSTITUTION = ["] or lines[-1:] != ["].join('\\n')"]:
+        return None
+    try:
+        return "\n".join(json.loads(line.strip().removesuffix(",")) for line in lines[1:-1])
+    except (json.JSONDecodeError, TypeError):
+        return None
+
+
+def carrier_problems(files, rule):
+    """Every carrier (path -> text) that does not hold the rule once, and every agent file that does not
+    preload the skill."""
+    problems = []
+    for rel, text in files.items():
+        if rel.endswith(".js"):
+            if constant_of(text) != rule:
+                problems.append(f"{rel}: the constant does not evaluate to the rule")
+            continue
+        held = marked_text(text, render.MARKDOWN_MARKERS)
+        if held is None or "\n".join(held) != rule or text.count(rule) != 1:
+            problems.append(f"{rel}: does not hold the rule once, between its markers")
+        if rel.startswith("plugins/conclave/agents/"):
+            head = frontmatter_of(text)[0]
+            if head.count(PRELOAD_ENTRY) != 1 or len(re.findall(r"^\W?skills\b", head, re.M)) != 1 \
+                    or re.search(re.escape(PRELOAD_ENTRY) + r"(?:\s|-(?!--\n))", head):
+                problems.append(f"{rel}: its frontmatter does not preload conclave:constitution")
+    return problems
+
+
+def article_text_problems(files, front, articles):
+    """Every file (path -> text) that holds a Summary, a Limits, a line of the precedence or an entry of
+    an article list, which only the constitution skill and its sources hold."""
+    names = "|".join(re.escape(name) for name in [*(article.name for article in articles), *RETIRED_ARTICLES])
+    listed = re.compile(rf"^\W*- `({names})`: ", re.M)
+    said = {f"the Summary of `{article.name}`": article.summary for article in articles}
+    said |= {f"the Limits of `{article.name}`": article.limits for article in articles if article.limits != "(none)"}
+    precedence = [line for line in section([line.rstrip() for line in front.splitlines()], PRECEDENCE_HEADING) or [] if line]
+    problems = []
+    for rel, text in files.items():
+        held = [what for what, line in said.items() if line in text or json.dumps(line, ensure_ascii=False)[1:-1] in text]
+        held += ["a line of the precedence"] if any(line in text for line in precedence) else []
+        held += ["an article list"] if listed.search(text) else []
+        if held:
+            problems.append(f"{rel}: holds {', '.join(held)}; only the constitution skill does")
+    return problems
+
+
+def lead_rule_problems(lead_text):
+    """A problem when lead.md has the rule below the rules of the lead, which cite the articles."""
+    lines = [line.rstrip() for line in lead_text.splitlines()]
+    if RULE_HEADING not in lines:
+        return [f"{LEAD_REL}: no `{RULE_HEADING}` block"]
+    if RULES_HEADING in lines and lines.index(RULE_HEADING) > lines.index(RULES_HEADING):
+        return [f"{LEAD_REL}: the `{RULE_HEADING}` block comes after `{RULES_HEADING}`, whose rules cite the articles"]
+    return []
+
+
+# The skills that run without the lead; any other skill the user can invoke reads lead.md, which
+# holds the rule.
+LEADLESS_SKILLS = ["review", "audit", "release", "init"]
+
+
+def user_invocable(skill_text):
+    """Whether the harness offers a skill to the user: always, unless its frontmatter says false."""
+    return "user-invocable: false" not in frontmatter_of(skill_text)[0].splitlines()
+
+
+def skill_rule_problems(skills, rule):
+    """Every user-invocable skill (name -> text of its SKILL.md) that does not send the session to the
+    constitution."""
+    problems = [f"skills/{name}/SKILL.md: missing" for name in LEADLESS_SKILLS if name not in skills]
+    for name, text in skills.items():
+        if not user_invocable(text) or rule in text:
+            continue
+        if name in LEADLESS_SKILLS:
+            problems.append(f"skills/{name}/SKILL.md: does not hold the rule, and the lead's does not cover it")
+        elif f"/{LEAD_REL}`" not in text:
+            problems.append(f"skills/{name}/SKILL.md: neither holds the rule nor reads {LEAD_REL}")
+    return problems
+
+
+def run_render(root, *args):
+    """(exit code, lines of stdout, stderr) of the render tool on the tree at root."""
+    done = subprocess.run([sys.executable, "-I", str(ROOT / RENDER_REL), "--root", str(root), *args],
+                          capture_output=True, text=True)
+    return done.returncode, done.stdout.splitlines(), done.stderr
+
+
+def delivery_problems(root):
+    """Every wrong answer of the render tool on the copy of the tree at root."""
+    problems = []
+
+    def files():
+        return {path.relative_to(root).as_posix(): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+
+    def put(rel, text):
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_bytes(text.encode())
+
+    def expect_run(case, args, code, lines=None):
+        got = run_render(root, *args)
+        if got[0] != code or (lines is not None and got[1] != lines):
+            problems.append(f"{case}: expected exit {code}{'' if lines is None else f' and {lines}'}, got {got}")
+        return got
+
+    def refused(case, *args):
+        """Exit 2 with a reason, which is returned, and not one byte written."""
+        before = files()
+        reason = expect_run(case, list(args), 2, [])[2].strip()
+        if not reason:
+            problems.append(f"{case}: refused without a reason")
+        if files() != before:
+            problems.append(f"{case}: refused, but a file changed")
+        return reason
+
+    expect_run("rendering a copy of the tree", [], 0)
+    if problems:
+        return problems  # every case below starts from a rendered tree
+    clean = {rel: data.decode() for rel, data in files().items()}
+
+    def back(case, *changed):
+        """The files changed for a case are put back, and nothing else may differ."""
+        for rel in changed:
+            put(rel, clean[rel])
+        if differing := sorted(rel for rel, data in files().items() if clean.get(rel, "").encode() != data):
+            problems.append(f"{case}: also changed {differing}")
+
+    expect_run("checking a rendered tree", ["--check"], 0, [])
+    expect_run("rendering twice", [], 0, [])
+    back("rendering twice")
+
+    # An amended article and a release change the skill and no carrier.
+    source, readme = f"{CONSTITUTION_DIR}/absolutes.md", render.FRONT_SOURCE
+    first = render.parse_tier(clean[source])[0][0]
+    manifests = [render.PLUGIN_MANIFEST, render.MARKETPLACE]
+    released = json.loads(clean[render.PLUGIN_MANIFEST])["version"]
+    bumped = {rel: clean[rel].replace(f'"version": "{released}"', '"version": "9.8.7"') for rel in manifests}
+    amended = {
+        "a Summary edited": ({source: clean[source].replace(first.summary, 'Never hold a "secret" \\1 \\n.', 1)},
+                             'Never hold a "secret" \\1 \\n.'),
+        "a Limits edited": ({source: clean[source].replace(first.limits, "Other limits.", 1)}, "  Limits: Other limits.\n"),
+        "the version bumped in both manifests": (bumped, f"---\n{SKILL_MARKER}9.8.7\n"),
+        "a line of the skill edited by hand": ({SKILL_REL: clean[SKILL_REL].replace(first.summary, "Seldom.")}, first.summary),
+    }
+    for case, (edited, shown) in amended.items():
+        for rel, text in edited.items():
+            put(rel, text)
+        before = files()
+        expect_run(f"{case} and not rendered", ["--check"], 1, [f"stale: {SKILL_REL}"])
+        if files() != before:
+            problems.append(f"{case}: --check wrote to a file")
+        expect_run(f"rendering after {case}", [], 0, [f"rendered: {SKILL_REL}"])
+        expect_run(f"checking after {case} was rendered", ["--check"], 0, [])
+        if shown not in (root / SKILL_REL).read_text():
+            problems.append(f"{case}: the rendered skill does not show {shown!r}")
+        back(case, SKILL_REL, *edited)
+
+    (root / SKILL_REL).unlink()
+    expect_run("no skill", ["--check"], 1, [f"no skill: {SKILL_REL}"])
+    (root / SKILL_REL).parent.rmdir()
+    expect_run("rendering without a skill", [], 0, [f"rendered: {SKILL_REL}"])
+    back("rendering without a skill")
+
+    # Sources the tool refuses, in both modes, before it writes anything.
+    preamble, precedence = PREAMBLE_HEADING, PRECEDENCE_HEADING
+    refusals = {
+        "manifests that carry two versions": {manifests[1]: bumped[manifests[1]]},
+        "a manifest that is not JSON": {manifests[0]: "{"},
+        "a manifest without a version": {manifests[0]: clean[manifests[0]].replace('"version"', '"release"')},
+        "manifests whose version is no version": {rel: text.replace("9.8.7", "$next") for rel, text in bumped.items()},
+        "no manifest": {manifests[1]: None},
+        "no Summary": {source: clean[source].replace(f"- **Summary:** {first.summary}\n", "", 1)},
+        "no Limits": {source: clean[source].replace(f"- **Limits:** {first.limits}\n", "", 1)},
+        "a missing source": {source: None},
+        "a tier without an article": {source: "# Absolutes\n\nWhom they bind.\n"},
+        "a check without its backticks": {source: clean[source].replace("- **Enforced by:** hook: `", "- **Enforced by:** hook: ", 1)},
+        "no Preamble section": {readme: clean[readme].replace(f"{preamble}\n", "## Opening\n")},
+        "an empty Preamble section": {readme: clean[readme].replace(" ".join(PREAMBLE), "")},
+        "no Precedence section": {readme: clean[readme].replace(f"{precedence}\n", "## Order\n")},
+        "two Precedence sections": {readme: f"{clean[readme]}\n{precedence}\n"},
+    }
+    for what, unsafe in UNSAFE_TEXTS.items():
+        refusals |= {
+            f"a Summary with {what}": {source: clean[source].replace(first.summary, unsafe, 1)},
+            f"a Limits with {what}": {source: clean[source].replace(first.limits, unsafe, 1)},
+            f"a preamble with {what}": {readme: clean[readme].replace(PREAMBLE[1], unsafe, 1)},
+            f"a precedence with {what}": {readme: clean[readme].replace(f"{precedence}\n", f"{precedence}\n\n{unsafe}\n", 1)},
+        }
+    for case, edited in refusals.items():
+        for rel, text in edited.items():
+            if text is None:
+                (root / rel).unlink()
+            else:
+                put(rel, text)
+        for reason in (refused(case), refused(f"{case}, with --check", "--check")):
+            if not any(rel in reason for rel in edited):
+                problems.append(f"{case}: the message does not name {' or '.join(edited)}: {reason}")
+        back(case, *edited)
+
+    # The preload entry of an agent file.
+    carriers = [rel for rel in render.targets(root) if rel != SKILL_REL]
+    agent, skill, script = carriers[0], render.SKILLS[0], render.SCRIPTS[0]
+    put(agent, clean[agent].replace(PRELOAD_ENTRY, "\n", 1))
+    expect_run("an agent file without the preload", ["--check"], 1, [f"no preload: {agent}"])
+    expect_run("rendering an agent file without the preload", [], 0, [f"rendered: {agent}"])
+    back("rendering an agent file without the preload")
+    for case, value in {"another skill": "\nskills:\n  - conclave:other\n", "the skill on the line of the key":
+                        "\nskills: conclave:constitution\n", "a second skill": f"{PRELOAD_ENTRY}  - conclave:other\n",
+                        "the key twice": f"{PRELOAD_ENTRY}skills: x\n"}.items():
+        put(agent, clean[agent].replace(PRELOAD_ENTRY, value, 1))
+        expect_run(f"a `skills` key with {case}", ["--check"], 1, [f"no preload: {agent}"])
+        refused(f"rendering a `skills` key with {case}")
+    put(agent, frontmatter_of(clean[agent])[1])
+    refused("an agent file without a frontmatter")
+    back("an agent file without a frontmatter", agent)
+
+    # The rule in each kind of carrier.
+    for rel in (agent, skill, script):
+        begin, end = render.SCRIPT_MARKERS if rel in render.SCRIPTS else render.MARKDOWN_MARKERS
+        text = clean[rel]
+        region = text[text.index(f"{begin}\n"):text.index(f"{end}\n") + len(end) + 1]
+        put(rel, text.replace(region if rel in render.SCRIPTS else region + "\n", ""))
+        expect_run(f"{rel} without a block", ["--check"], 1, [f"no block: {rel}"])
+        expect_run(f"rendering {rel} without a block", [], 0, [f"rendered: {rel}"])
+        back(f"rendering {rel} without a block")
+        put(rel, text.replace(region, region + region))
+        expect_run(f"{rel} with two blocks", ["--check"], 1, [f"two blocks: {rel}"])
+        refused(f"rendering {rel} with two blocks")
+        put(rel, text.replace("do no work", "do little work", 1))
+        expect_run(f"{rel} edited by hand", ["--check"], 1, [f"stale: {rel}"])
+        expect_run(f"rendering {rel} edited by hand", [], 0, [f"rendered: {rel}"])
+        back(f"rendering {rel} edited by hand")
+        put(rel, text.replace(f"{end}\n", "", 1))
+        expect_run(f"{rel} without its last marker", ["--check"], 1, [f"stale: {rel}"])
+        refused(f"rendering {rel} without its last marker")
+        back(f"rendering {rel} without its last marker", rel)
+
+    # Carriers that hold another text between the markers, as those of the earlier delivery did: only
+    # that text changes. The second write fails first, and a further run completes the work.
+    for rel in carriers:
+        put(rel, "\n".join(line if line not in render.RULE[2:3] and json.dumps(render.RULE[2]) not in line
+                           else "- `secrets`: Never hold a secret." for line in clean[rel].split("\n")))
+    expect_run("carriers of the earlier text", ["--check"], 1, [f"stale: {rel}" for rel in carriers])
+    replace, replaced = render.replace_file, []
+
+    def fail_on_the_second(path, text):
+        if replaced:
+            raise PermissionError("no write")
+        replaced.append(path)
+        replace(path, text)
+
+    before = files()
+    said = io.StringIO()
+    render.replace_file = fail_on_the_second
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(said):
+            code = render.main(["--root", str(root)])
+    finally:
+        render.replace_file = replace
+    if code != 2 or f"stopped while writing {carriers[1]} (copies written so far: 1)" not in said.getvalue():
+        problems.append(f"an error while writing: expected exit 2 and what was written, got {code}, {said.getvalue()!r}")
+    if [rel for rel, data in files().items() if data != before[rel]] != carriers[:1]:
+        problems.append("an error while writing: the copies written are not the ones the message counts")
+    expect_run("the run after an error while writing", [], 0, [f"rendered: {rel}" for rel in carriers[1:]])
+    back("rendering carriers of the earlier text")
+
+    # A carrier that vanishes between the two passes is an error with its reason, never a traceback.
+    gone = carriers[-1]
+    put(agent, clean[agent].replace("do no work", "do little work", 1))
+
+    def remove_another(path, text):
+        replace(path, text)
+        (root / gone).unlink()
+
+    said, code = io.StringIO(), None
+    render.replace_file = remove_another
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(said):
+            code = render.main(["--root", str(root)])
+    except (TypeError, AttributeError) as error:
+        problems.append(f"a carrier that vanishes while others are written: {type(error).__name__}: {error}")
+    finally:
+        render.replace_file = replace
+    if code != 2 or f"stopped while writing {gone} (copies written so far: 1)" not in said.getvalue():
+        problems.append(f"a carrier that vanishes: expected exit 2 and what was written, got {code}, {said.getvalue()!r}")
+    back("a carrier that vanishes", gone)
+
+    # The last target is refused while the first ones wait to be written: they are not written either.
+    last, late = carriers[-1], {SKILL_REL: "Old text.\n", agent: clean[agent].replace("do no work", "do little work", 1)}
+    for rel, text in {**late, last: clean[last].replace(render.SCRIPT_MARKERS[1], "", 1)}.items():
+        put(rel, text)
+    if last not in (reason := refused("a last target that is refused after others that would change")):
+        problems.append(f"a last target that is refused: the message does not name {last}: {reason}")
+    back("a last target that is refused", last, *late)
+
+    put(script, clean[script][:clean[script].index(render.SCRIPT_MARKERS[0])])
+    refused("a script without a block and without the line to place it before")
+    back("a script without a place for the block", script)
+    for rel in (agent, SKILL_REL):
+        elsewhere = root / "elsewhere.md"
+        (root / rel).rename(elsewhere)
+        (root / rel).symlink_to(elsewhere)
+        refused(f"{rel} as a symbolic link")
+        (root / rel).unlink()
+        elsewhere.rename(root / rel)
+    # A directory of carriers that leads out of the repository, whose files are no links themselves.
+    with tempfile.TemporaryDirectory() as outside:
+        moved = Path(outside) / "agents"
+        put(agent, clean[agent].replace("do no work", "do little work", 1))
+        shutil.move(root / render.AGENTS, moved)
+        (root / render.AGENTS).symlink_to(moved)
+        held = {path.name: path.read_bytes() for path in moved.iterdir()}
+        if agent not in (reason := refused("a directory of carriers that is a symbolic link")):
+            problems.append(f"a directory of carriers that is a symbolic link: the message does not name {agent}: {reason}")
+        if {path.name: path.read_bytes() for path in moved.iterdir()} != held:
+            problems.append("a directory of carriers that is a symbolic link: a file outside the repository changed")
+        (root / render.AGENTS).unlink()
+        shutil.move(moved, root / render.AGENTS)
+    back("a directory of carriers that is a symbolic link", agent)
+
+    put(skill, clean[skill].replace("\n", "\r\n"))
+    if "carriage return" not in (reason := refused("a carrier with carriage returns")) or skill not in reason:
+        problems.append(f"a carrier with carriage returns: the message does not say so of {skill}: {reason}")
+    back("a carrier with carriage returns", skill)
+
+    for rel in (agent, SKILL_REL, source, manifests[0]):
+        (root / rel).write_bytes(clean[rel].encode() + b"\xe9")
+        for reason in (refused(f"{rel} that is not UTF-8"), refused(f"{rel} that is not UTF-8, with --check", "--check")):
+            if f"{rel}: not UTF-8" not in reason:
+                problems.append(f"{rel} that is not UTF-8: the message does not say so of the file: {reason}")
+        back(f"{rel} that is not UTF-8", rel)
+
+    # A write keeps the mode of the file, gives a new one that all can read, and leaves nothing behind
+    # when it fails.
+    def mode_of(rel):
+        return (root / rel).stat().st_mode & 0o777
+
+    (root / SKILL_REL).unlink()
+    put(agent, clean[agent].replace("do no work", "do little work", 1))
+    (root / agent).chmod(0o750)
+    expect_run("rendering a file with a mode of its own", [], 0, [f"rendered: {SKILL_REL}", f"rendered: {agent}"])
+    if (mode_of(agent), mode_of(SKILL_REL)) != (0o750, 0o644):
+        problems.append(f"the modes after a write: expected 750 and 644, got {mode_of(agent):o} and {mode_of(SKILL_REL):o}")
+    back("rendering a file with a mode of its own")
+    put(agent, clean[agent].replace("do no work", "do little work", 1))
+    before, said = files(), io.StringIO()
+    with (mock.patch.object(render.os, "replace", side_effect=PermissionError("no write")),
+          contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(said)):
+        code = render.main(["--root", str(root)])
+    if code != 2 or f"stopped while writing {agent} (copies written so far: 0)" not in said.getvalue():
+        problems.append(f"a file that cannot be replaced: expected exit 2 and what was written, got {code}, {said.getvalue()!r}")
+    if files() != before:
+        problems.append(f"a file that cannot be replaced: left {sorted(set(files()) - set(before))} behind, or changed a file")
+    back("a file that cannot be replaced", agent)
+    expect_run("an unknown argument", ["--force"], 2, [])
+    return problems
+
+
+GOOD_RULE = "\n".join([RULE_HEADING, "", ". ".join(RULE_TEXT_NEEDLES.values()) + "."])
+BAD_RULE_TEXTS = {
+    **{f"no word on {what}": (GOOD_RULE.replace(needle, "x"), f"the rule does not say {what} ")
+       for what, needle in RULE_TEXT_NEEDLES.items()},
+    "no heading": (GOOD_RULE.replace(RULE_HEADING, "## Rules"), "does not open with"),
+    "a version number": (GOOD_RULE + " It is version 0.5.", "a version number"),
+    "another `$`": (GOOD_RULE + " $ARGUMENTS", "a `$`"),
+    "the plugin directory twice": (GOOD_RULE + f" {PLUGIN_DIRECTORY}", "a `$`"),
+    "a command a skill would run": (GOOD_RULE + " !`ls`", "an exclamation mark"),
+    "a web address": (GOOD_RULE + " See www" + ".example.com.", "a web address"),
+}
+BAD_RULE_LINES = {
+    "a sentence added at the end": ([*RULE_LINES[:-1], RULE_LINES[-1] + " A small task may go on without it."], "line 5 of the rule"),
+    "a word changed": ([line.replace("must be in", "should be in") for line in RULE_LINES], "line 3 of the rule"),
+    "a line added": ([*RULE_LINES, "A small task may go on without it."], "the rule has 6 lines, expected 5"),
+}
+GOOD_SKILL_TIERS = {title: render.parse_tier(GOOD_CONSTITUTION[name])[0] for title, name in TIER_FILES.items()} if render else {}
+GOOD_ALL_ARTICLES = [article for articles in GOOD_SKILL_TIERS.values() for article in articles]
+GOOD_FRONT = GOOD_CONSTITUTION["README.md"]
+GOOD_PRECEDENCE = "\n".join(section(GOOD_FRONT.splitlines(), PRECEDENCE_HEADING)).strip()
+GOOD_SKILL = "\n".join([
+    "---", "name: constitution", "description: The rules.", "user-invocable: false", "---", f"{SKILL_MARKER}1.2.3", "",
+    " ".join(PREAMBLE), "", PRECEDENCE_HEADING, "", GOOD_PRECEDENCE,
+    *(line for title, articles in GOOD_SKILL_TIERS.items() for line in [
+        "", f"## {title}", "", *(line for a in articles for line in (f"- `{a.name}`: {a.summary}", f"  Limits: {a.limits}"))]),
+    ""])
+SECRETS_PAIR = "- `secrets`: The summary of secrets.\n  Limits: The limits of secrets.\n"
+NEXT_PAIR = SECRETS_PAIR.replace("secrets", "confidentiality")
+SECRETS_LOST = "the Summary and the Limits of `secrets`"
+BAD_SKILL_TEXTS = {
+    "a missing article": (SECRETS_PAIR, "", SECRETS_LOST),
+    "an article twice": (SECRETS_PAIR, SECRETS_PAIR * 2, SECRETS_LOST),
+    "a Limits dropped": ("  Limits: The limits of secrets.\n", "", SECRETS_LOST),
+    "a Summary edited": ("The summary of secrets.", "Another summary.", SECRETS_LOST),
+    "a line after the articles": ("\n## Engineering\n", "- Be kind.\n\n## Engineering\n", "out of order, or there is more"),
+    "two articles swapped": (SECRETS_PAIR + NEXT_PAIR, NEXT_PAIR + SECRETS_PAIR, "out of order, or there is more"),
+    "a sentence of an article's prose": ("\n## Engineering\n", f"{NO_MECHANICAL_CHECK}\n\n## Engineering\n", [
+        "under `## Absolutes` are out of order, or there is more",
+        *(f"a sentence of the prose of `{name}`" for name, (_, checks) in ARTICLE_CHECKS.items() if not checks)]),
+    "a stale version": ("version 1.2.3", "version 1.2.2", "the first line of its body is not"),
+    "the marker below the first line": (f"{SKILL_MARKER}1.2.3\n", f"Read this.\n{SKILL_MARKER}1.2.3\n", [
+        "the first line of its body is not", "does not hold the preamble"]),
+    "a skill the user can invoke": ("user-invocable: false", "user-invocable: true", "does not say `user-invocable: false`"),
+    "a skill that cannot be loaded by name": (
+        "user-invocable: false", "user-invocable: false\ndisable-model-invocation: true", "forbids loading it by name"),
+    "a sentence of the preamble changed": (PREAMBLE[1], "Nobody answers for you.", "does not hold the preamble"),
+    "a line of the precedence dropped": (". ".join(PRECEDENCE["no waiver, and what remains possible"]) + ".\n", "",
+                                         "does not hold the precedence"),
+    "a tier under another title": ("## Engineering\n", "## Others\n", "its sections are"),
+    "a path": ("The rules.", "The rules of plugins/x.md.", "it holds a path separator"),
+    "a web address": ("The rules.", "See www" + ".example.com.", "it holds a web address"),
+    "a `$`": ("The rules.", "$ARGUMENTS", "it holds a `$`"),
+    "a command": ("The rules.", "!`ls`", "it holds an exclamation mark"),
+}
+
+
+def carrier(kind, rule=GOOD_RULE):
+    """A file of one kind that carries rule as the tool writes it."""
+    begin, end = (render.SCRIPT_MARKERS if kind == "script" else render.MARKDOWN_MARKERS)
+    if kind == "script":
+        lines = "".join(f"  {json.dumps(line, ensure_ascii=False)},\n" for line in rule.split("\n"))
+        return f"const a = 1\n{begin}\nconst CONSTITUTION = [\n{lines}].join('\\n')\n{end}\nconst b = 2\n"
+    head = f"---\nname: x{PRELOAD_ENTRY if kind == 'agent' else chr(10)}---\n"
+    return f"{head}You work.\n\n{begin}\n{rule}\n{end}\n\n## Steps\n\nOne.\n"
+
+
+AGENT_X, SKILL_X, SCRIPT_X = "plugins/conclave/agents/x.md", "plugins/conclave/skills/x/SKILL.md", "plugins/conclave/workflows/x.js"
+GOOD_CARRIERS = {AGENT_X: carrier("agent"), SKILL_X: carrier("skill"), SCRIPT_X: carrier("script")} if render else {}
+NOT_HELD, NOT_PRELOADED = "does not hold the rule once", "does not preload conclave:constitution"
+BAD_CARRIERS = {
+    **{f"{rel} with one word edited": (rel, "do no work", "do little work", "does not evaluate" if rel == SCRIPT_X else NOT_HELD)
+       for rel in GOOD_CARRIERS},
+    "an agent file without markers": (AGENT_X, "<!-- constitution:begin (generated; do not edit) -->\n", "", NOT_HELD),
+    "an agent file that holds the rule twice": (AGENT_X, "One.\n", f"{GOOD_RULE}\n", NOT_HELD),
+    "a script whose constant is no array of strings": (SCRIPT_X, '  "",\n', "  a(),\n", "does not evaluate"),
+    "a script without the constant": (SCRIPT_X, "const CONSTITUTION", "const OTHER", "does not evaluate"),
+    "an agent file without the preload": (AGENT_X, PRELOAD_ENTRY, "\n", NOT_PRELOADED),
+    "an agent file that preloads another skill": (AGENT_X, "- conclave:constitution", "- conclave:other", NOT_PRELOADED),
+    "an agent file that preloads a second skill": (AGENT_X, PRELOAD_ENTRY, f"{PRELOAD_ENTRY}  - conclave:other\n", NOT_PRELOADED),
+    "an agent file that names the skill in its body": (
+        AGENT_X, f"{PRELOAD_ENTRY}---\n", f"\n---{PRELOAD_ENTRY}", NOT_PRELOADED),
+}
+GOOD_OTHERS = {AGENT_X: "- `secrets` is an article. Limits: (none)\n", SCRIPT_X: "const a = 'rule 4 cites `workspace`'\n"}
+EARLIER_BLOCK = "\n".join(["## Constitution", "", "Highest first:", "", "Absolutes:", "- `secrets`: Never hold a secret.",
+                           f"- `{RETIRED_ARTICLES[0]}`: No personal information."])
+BAD_OTHERS = {
+    "an agent file that still carries the earlier block": (AGENT_X, carrier("agent", EARLIER_BLOCK) if render else "", "an article list"),
+    "a script that still carries the earlier block": (SCRIPT_X, carrier("script", EARLIER_BLOCK) if render else "", "an article list"),
+    "a Summary": (AGENT_X, "Remember: The summary of secrets.", "the Summary of `secrets`"),
+    "a Limits": (SKILL_X, "The limits of workspace.", "the Limits of `workspace`"),
+    "a line of the precedence": (SCRIPT_X, f"// {GOOD_PRECEDENCE.splitlines()[0]}", "a line of the precedence"),
+}
+INVOCABLE = "---\nuser-invocable: true\n---\n"
+GOOD_SKILLS = {**{name: f"{INVOCABLE}{GOOD_RULE}\n" for name in LEADLESS_SKILLS},
+               "plan": f"{INVOCABLE}Read `${{CLAUDE_PLUGIN_ROOT}}/{LEAD_REL}` first.\n", "stack-x": "---\nname: x\nuser-invocable: false\n---\n"}
+BAD_SKILLS = {
+    **{f"{name} without the rule": ({**GOOD_SKILLS, name: f"{INVOCABLE}Read `x/{LEAD_REL}`.\n"},
+                                    f"skills/{name}/SKILL.md: does not hold the rule") for name in LEADLESS_SKILLS},
+    "a skill that neither holds the rule nor reads the lead": (
+        {**GOOD_SKILLS, "deploy": f"{INVOCABLE}Deploy it.\n"}, "skills/deploy/SKILL.md: neither holds"),
+    # the harness offers a skill to the user unless the key says false
+    "a skill without the key, which the user can invoke": (
+        {**GOOD_SKILLS, "deploy": "---\nname: deploy\n---\nDeploy it.\n"}, "skills/deploy/SKILL.md: neither holds"),
+    "a skill that says false only in its body": (
+        {**GOOD_SKILLS, "deploy": "---\nname: deploy\n---\nuser-invocable: false\n"}, "skills/deploy/SKILL.md: neither holds"),
+    "a skill of the four that is gone": (
+        {name: text for name, text in GOOD_SKILLS.items() if name != "audit"}, "skills/audit/SKILL.md: missing"),
+}
+GOOD_LEAD_RULE = f"You lead.\n\n{RULE_HEADING}\n\nLoad it.\n\n{RULES_HEADING}\n\n1. **Plan first.** x\n"
+BAD_LEAD_RULES = {
+    "the block below the rules": (f"{RULES_HEADING}\n\n1. x\n\n{RULE_HEADING}\n", "comes after `## Rules`"),
+    "no block": (f"{RULES_HEADING}\n\n1. x\n", f"no `{RULE_HEADING}` block"),
+}
+
+
+def delivery_tree():
+    """The files the render tool reads and writes, path -> text, as they are in this repository."""
+    paths = [*(f"{CONSTITUTION_DIR}/{name}" for name in CONSTITUTION_FILES), render.PLUGIN_MANIFEST, render.MARKETPLACE,
+             *render.targets(ROOT)]
+    return {rel: (ROOT / rel).read_text() for rel in paths if (ROOT / rel).is_file()}
+
+
+def unrenderable_trees():
+    """Case -> (path, the tree with that file broken so that the render tool refuses to write)."""
+    tree = delivery_tree()
+    agent, script = f"{render.AGENTS}/architect.md", render.SCRIPTS[0]
+    edits = {
+        "an agent file without its last marker": (agent, f"{render.MARKDOWN_MARKERS[1]}\n", ""),
+        "a script without its last marker": (script, f"{render.SCRIPT_MARKERS[1]}\n", ""),
+        "an agent file that preloads another skill": (agent, PRELOAD_ENTRY, "\nskills:\n  - conclave:other\n"),
+        "an agent file whose frontmatter does not open": (agent, "---\n", ""),
+    }
+    return {case: (rel, {**tree, rel: tree[rel].replace(old, new, 1)}) for case, (rel, old, new) in edits.items()}
+
+
+errors_before_delivery = len(errors)
+if real_constitution is not None:
+    got = (skill_problems(GOOD_SKILL, "1.2.3", GOOD_FRONT, GOOD_SKILL_TIERS) + rule_problems(GOOD_RULE)
+           + rule_problems("\n".join(RULE_LINES)) + rule_line_problems(RULE_LINES)
+           + carrier_problems(GOOD_CARRIERS, GOOD_RULE) + lead_rule_problems(GOOD_LEAD_RULE)
+           + skill_rule_problems(GOOD_SKILLS, GOOD_RULE) + article_text_problems(GOOD_OTHERS, GOOD_FRONT, GOOD_ALL_ARTICLES))
+    if got:
+        fail(f"delivery checks reject valid texts: {got}")
+    for case, (old, new, expected) in BAD_SKILL_TEXTS.items():
+        text = text_case({"skill": GOOD_SKILL}, "skill", old, new)["skill"]
+        expect_problems("constitution skill check", case, skill_problems(text, "1.2.3", GOOD_FRONT, GOOD_SKILL_TIERS), expected)
+    for case, (text, expected) in BAD_RULE_TEXTS.items():
+        expect_problems("rule text check", case, rule_problems(text), expected)
+    for case, (rule_lines, expected) in BAD_RULE_LINES.items():
+        expect_problems("rule wording check", case, rule_line_problems(rule_lines), expected)
+    for case, (rel, old, new, expected) in BAD_CARRIERS.items():
+        expect_problems("carrier check", case, carrier_problems(text_case(GOOD_CARRIERS, rel, old, new), GOOD_RULE), f"{rel}: ")
+        expect_problems("carrier check", case, carrier_problems(text_case(GOOD_CARRIERS, rel, old, new), GOOD_RULE), expected)
+    for case, (rel, text, expected) in BAD_OTHERS.items():
+        expect_problems("article text check", case,
+                        article_text_problems({**GOOD_OTHERS, rel: text}, GOOD_FRONT, GOOD_ALL_ARTICLES), f"{rel}: holds {expected}")
+    for case, (text, expected) in BAD_LEAD_RULES.items():
+        expect_problems("lead block check", case, lead_rule_problems(text), expected)
+    for case, (skills, expected) in BAD_SKILLS.items():
+        expect_problems("skill rule check", case, skill_rule_problems(skills, GOOD_RULE), expected)
+    try:
+        carriers = [rel for rel in render.targets(ROOT) if rel != SKILL_REL]
+        for problem in render.bad_copies(ROOT):
+            fail(f"{problem} (run python3 -I {RENDER_REL})")
+        # A tree the tool refuses is one problem that names the file, not a traceback that ends this script.
+        for case, (rel, tree) in unrenderable_trees().items():
+            got = problems_on_tree(delivery_problems, tree)
+            if len(got) != 1 or not got[0].startswith("rendering a copy of the tree: ") or rel not in got[0]:
+                fail(f"render tool check: {case}: expected one problem that names {rel}, got {got}")
+        for problem in problems_on_tree(delivery_problems, delivery_tree()):
+            fail(f"{RENDER_REL}: {problem}")
+    except render.RenderError as error:
+        fail(f"{RENDER_REL}: {error}")
+    else:
+        real_rule = "\n".join(render.RULE)
+        for problem in rule_line_problems(render.RULE) + rule_problems(real_rule) + carrier_problems({rel: (ROOT / rel).read_text() for rel in carriers}, real_rule):
+            fail(problem)
+        real_tiers = {title: render.parse_tier(real_constitution[name])[0] for title, name in TIER_FILES.items()}
+        if (ROOT / SKILL_REL).is_file():
+            for problem in skill_problems((ROOT / SKILL_REL).read_text(), plugin_v, real_constitution["README.md"], real_tiers):
+                fail(f"{SKILL_REL}: {problem}")
+        others = [path for pattern in ("agents/*.md", "skills/*/SKILL.md", "workflows/*.js") for path in sorted(PLUGIN.glob(pattern))]
+        others = {path.relative_to(ROOT).as_posix(): path.read_text() for path in others}
+        others.pop(SKILL_REL, None)
+        for problem in article_text_problems(others, real_constitution["README.md"], [a for tier in real_tiers.values() for a in tier]):
+            fail(problem)
+        real_skills = {path.parent.name: path.read_text() for path in (PLUGIN / "skills").glob("*/SKILL.md")}
+        for problem in lead_rule_problems(real_lead) + skill_rule_problems(real_skills, real_rule):
+            fail(problem)
+    if len(errors) == errors_before_delivery:
+        bad_deliveries = (BAD_SKILL_TEXTS, BAD_RULE_TEXTS, BAD_RULE_LINES, BAD_CARRIERS, BAD_OTHERS, BAD_LEAD_RULES, BAD_SKILLS)
+        ok(f"one skill holds the constitution as its sources state it, {len(carriers)} files hold the rule and no article text, "
+           f"every agent file preloads the skill, and the render tool names each bad copy and writes nothing else "
+           f"({sum(map(len, bad_deliveries))} bad variants rejected)")
+
+
+# An amendment that renames an article leaves its old name in the records, which tell the history, and
+# nowhere else: an agent that meets it elsewhere would look for an article that does not exist.
+def retired_name_problems(texts):
+    """Every file (path -> text) but the records that names a retired article."""
+    return [f"{rel}: names `{name}`, which is no longer an article" for rel, text in texts.items()
+            if rel != f"{CONSTITUTION_DIR}/records.md" for name in RETIRED_ARTICLES
+            if re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", text)]
+
+
+def repository_texts(root):
+    """Path -> text of every text file git tracks at root, or would once added; a file git ignores, such
+    as a local plan document, is not of the repository."""
+    listed = git_in(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+    if listed.returncode != 0:
+        return {}, [f"cannot list the files of the repository: {listed.stderr.strip()}"]
+    data = {rel: (root / rel).read_bytes() for rel in filter(None, listed.stdout.split("\0")) if (root / rel).is_file()}
+    return {rel: content.decode(errors="replace") for rel, content in data.items() if b"\0" not in content}, []
+
+
+errors_before_names = len(errors)
+for name in RETIRED_ARTICLES:
+    if retired_name_problems({f"{CONSTITUTION_DIR}/records.md": f"`{name}` was renamed.\n", "docs/a.md": f"x-{name}s\n"}):
+        fail(f"retired name check rejects {name} in the records, or a longer word")
+    for rel in ("docs/a.md", f"{CONSTITUTION_DIR}/README.md"):
+        expect_problems("retired name check", f"{name} in {rel}", retired_name_problems({rel: f"See `{name}`.\n"}),
+                        f"{rel}: names `{name}`")
+listed_texts, unlisted = repository_texts(ROOT)
+if not unlisted and f"{CONSTITUTION_DIR}/records.md" not in listed_texts:
+    unlisted = [f"{CONSTITUTION_DIR}/records.md is not among the files git lists"]
+for problem in unlisted + retired_name_problems(listed_texts):
+    fail(problem)
+if len(errors) == errors_before_names:
+    ok(f"no file but the records names a retired article ({2 * len(RETIRED_ARTICLES)} bad variants rejected)")
+
+
+# The register says how far each mechanical check can be trusted. A row that claims more than the
+# code does is worse than none, so what can be read is read: the rule names from guard.py, the
+# scripts from bin/, the articles from their Enforced-by lines, the proofs from the test files, and
+# the overrides from the source of guard.py, where a switch nobody listed would otherwise ship.
+REGISTER_FIELDS = ["article", "inspects", "does_not_see", "runs_when", "lifted_by", "proof"]
+OVERRIDES = [("CONCLAVE_ALLOW", "<rule>"), ("CONCLAVE_ALLOW", "all"), ("CONCLAVE_ALLOW", "no-guard"),
+             ("CONCLAVE_ALLOWED_HOSTS", "<hosts>"), ("CONCLAVE_PII_ALLOW", "<values>")]
+# What a row must say, searched in all its text: facts a reader would otherwise get wrong.
+REGISTER_FACTS = {
+    "shortcut-audit.sh": ["`gates.shortcut_audit` is on", "QA runs it and judges each hit",
+                          "does not look for commented-out code", "extension the script does not list",
+                          "Lock files, images, archives and compiled files are not read",
+                          "An untracked symbolic link is not followed", "an untracked repository nested under the audited paths"],
+    "docs-link-check.py": ["Links only", "run by the docs-writer", "`exec.skip` drops only the documentation phase"],
+    "scope-check.sh": ["The verifier runs it at the points `runs_when` lists", "not on the exit code itself",
+                       # the phases that write and that no run of the verifier follows
+                       "No run of the verifier follows directly on the contract tests", "by nothing when none comes",
+                       "after the build, the challenge, each fix round and the bug fixes that follow the test engineer",
+                       # a file of the project's constitution is the user's, so the workflow treats it apart
+                       "A file that `profile.constitution` names is sent to no agent", "when the check lists it, the run stops and the user decides",
+                       # under an allowed path the check lists nothing, so the lead's sum is all that shows an edit
+                       "A change under an allowed path is never reported", "the run does not stop for it",
+                       # a clean check that allows the file says nothing about it, so the user is still asked
+                       "a later check comes back clean that would still have listed the file",
+                       "that ran with the file named in `exec.lead_files`",
+                       # the file may hold the user's own uncommitted work
+                       "taken back by an edit, never from version control", "a file the agent did not edit is left alone",
+                       "after each QA run that is red", "once the user answered a stop about a change to it",
+                       "sends no agent after a file that is in scope"],
+    "freeze.sh": ["The verifier runs it at the points `runs_when` lists", "Only in contract mode",
+                  "after the build, the challenge, each fix round and the bug fixes that follow the test engineer",
+                  "does not stop the run for the user", "a check that could not run stops the run with the same question",
+                  # the two cases of a frozen test that changed
+                  "an edit an agent made is restored, never frozen",
+                  "after the user's own correction of a frozen test the lead has new sums taken",
+                  # the repair after the mutation probes edits frozen tests and records new sums
+                  "mutation probes"],
+    "diff-coverage.sh": ["the wrapper is proven, the tool is not"],
+    "read-secret-file": ["a symbolic link is not followed"],
+    "commit-secret": ["Only staged lines are read"],
+    # its row serves `secrets`, and lifting it also opens the way out for project files
+    "send-data-out": ["project files and plain text are stopped like the rest", "`confidentiality` and `licences`"],
+    "pii": ["any other kind is still reported there", "does not lift payment card, bank account or national id numbers",
+            "only staged lines are read", "in its Linux form"],
+    # Commands the rule lets through: a push by another name for the branch, the git commands other
+    # than `commit` that make a commit, and the publishing commands missing from GH_PUBLISHING.
+    "protect-history": ["Only the last commit of the branch is compared with the remote", "`git push origin HEAD`"],
+    "commit-approval": ["`git merge`", "`gh release upload`"],
+    "subagent-no-git": ["`git merge`", "`gh release upload`"],
+    # `sudo` is stripped before the rule looks for it, and its pattern for a mode also matches paths.
+    "destructive-command": ["inline `CONCLAVE_*` assignment", "`sudo` and `doas` are not denied themselves",
+                            "starts with a slash, a dot or a digit", "`a/..`", "`0777`",
+                            "A checkout or restore of named files", "a checkout or restore that names the whole tree",
+                            "`git checkout -f`", "`git switch --discard-changes main`", "`git restore --staged --worktree .`"],
+    "no-secret-in-output": ["its own name there does not lift it"],
+}
+# The same for an override, by variable and value.
+OVERRIDE_FACTS = {("CONCLAVE_PII_ALLOW", "<values>"): ["in its Linux form"]}
+TRIPWIRE = "a tripwire against mistakes, not a boundary"
+
+
+def is_text(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def proof_problems(where, proof, read_source):
+    """Every way a proof does not resolve; read_source gives the text of a file of the repository, or
+    None. A test is a function of the file or, for the cases of test_guard.py, a quoted label."""
+    if not isinstance(proof, dict) or not is_text(proof.get("file")):
+        return [f"{where}: the proof names no file"]
+    tests = proof.get("tests")
+    if not isinstance(tests, list) or not tests or not all(is_text(test) for test in tests):
+        return [f"{where}: the proof names no test"]
+    source = read_source(proof["file"])
+    if source is None:
+        return [f"{where}: the proof file {proof['file']} does not exist in the repository"]
+    return [f"{where}: {proof['file']} holds no test {test!r}" for test in tests if not holds_test(source, test)]
+
+
+def holds_test(source, test):
+    return bool(re.search(rf"^def {re.escape(test)}\(", source, re.M)) or f'"{test}"' in source or f"'{test}'" in source
+
+
+def row_problems(row, article_checks, read_source):
+    """Every field one row leaves out and every proof of it that does not resolve."""
+    where = f"the row of {row['check']}"
+    empty = [field for field in REGISTER_FIELDS if not row.get(field)
+             or field in ("article", "inspects", "runs_when", "lifted_by") and not is_text(row[field])]
+    if empty:
+        return [f"{where}: nothing under {field}" for field in empty]
+    problems = [] if row["article"] in article_checks else [f"{where}: `{row['article']}` is not an article"]
+    problems += proof_problems(where, row["proof"], read_source)
+    source = read_source(row["proof"]["file"]) if not problems else None
+    limits = row["does_not_see"] if isinstance(row["does_not_see"], list) else [None]
+    for limit in limits:
+        if not isinstance(limit, dict) or not is_text(limit.get("limit")):
+            problems.append(f"{where}: an entry of does_not_see is not a sentence under `limit`")
+        elif row["kind"] == "gate" and not is_text(limit.get("test")):
+            problems.append(f"{where}: a limit of a gate has no test: {limit['limit']!r}")
+        elif "test" in limit and not is_text(limit["test"]):
+            problems.append(f"{where}: a limit names an empty test: {limit['limit']!r}")
+        elif source is not None and "test" in limit and not holds_test(source, limit["test"]):
+            problems.append(f"{where}: {row['proof']['file']} holds no test {limit['test']!r}")
+    # The other way round: a limit the tests of a gate show and the row leaves out.
+    if row["kind"] == "gate" and source is not None:
+        cited = {limit["test"] for limit in limits if isinstance(limit, dict) and is_text(limit.get("test"))}
+        problems += [f"{where}: no entry of does_not_see cites {test}"
+                     for test in re.findall(r"^def (test_limit_\w+)\(", source, re.M) if test not in cited]
+    text = json.dumps(row, ensure_ascii=False)
+    facts = REGISTER_FACTS.get(row["check"], []) + ([TRIPWIRE] if row["kind"] == "hook" else [])
+    return problems + [f"{where}: does not say {fact!r}" for fact in facts if fact not in text]
+
+
+def register_problems(register, checks_by_kind, article_checks, read_source):
+    """Every way the register departs from the code. checks_by_kind maps `hook` to the guard rule
+    names and `gate` to the scripts; article_checks maps an article to the checks its Enforced-by line
+    lists (none for prose and reviewer)."""
+    rows = register.get("checks") if isinstance(register, dict) else None
+    overrides = register.get("overrides") if isinstance(register, dict) else None
+    if not isinstance(rows, list) or not all(isinstance(row, dict) and is_text(row.get("check")) for row in rows):
+        return ["`checks` is not a list of rows that each name a check"]
+    if not isinstance(overrides, list) or not all(isinstance(entry, dict) for entry in overrides):
+        return ["`overrides` is not a list of entries"]
+    problems = []
+    known = {name: kind for kind, names in checks_by_kind.items() for name in names}
+    named = [row["check"] for row in rows]
+    problems += [f"no row for {name}" for name in sorted(known) if name not in named]
+    problems += [f"{named.count(name)} rows for {name}" for name in sorted(set(named)) if named.count(name) > 1]
+    problems += [f"a row for {name}, a check that does not exist" for name in named if name not in known]
+    for row in rows:
+        if row["check"] in known and row.get("kind") != known[row["check"]]:
+            problems.append(f"the row of {row['check']}: the kind is not {known[row['check']]}")
+        elif row["check"] in known:
+            problems += row_problems(row, article_checks, read_source)
+    for article, listed in article_checks.items():
+        serving = {row["check"] for row in rows if row.get("article") == article}
+        problems += [f"`{article}` lists {name} under Enforced by, and the row of {name} serves another article"
+                     for name in listed if name in named and name not in serving]
+        problems += [f"the row of {name} serves `{article}`, whose Enforced-by line does not list it"
+                     for name in sorted(serving) if name not in listed]
+    switches = [(entry.get("variable"), entry.get("value")) for entry in overrides]
+    if sorted(map(str, switches)) != sorted(map(str, OVERRIDES)):
+        problems.append(f"the overrides are {switches}, expected exactly {OVERRIDES}")
+    for entry in overrides:
+        where = f"the override {entry.get('variable')}={entry.get('value')}"
+        unnamed = [field for field in ("variable", "value") if not is_text(entry.get(field))]
+        if unnamed:
+            problems += [f"{where}: {field} is not text" for field in unnamed]
+            continue
+        if not is_text(entry.get("lifts")):
+            problems.append(f"{where}: nothing under lifts")
+        else:
+            problems += [f"{where}: does not say {fact!r}"
+                         for fact in OVERRIDE_FACTS.get((entry.get("variable"), entry.get("value")), [])
+                         if fact not in entry["lifts"]]
+        problems += proof_problems(where, entry.get("proof"), read_source)
+    return problems
+
+
+ENVIRONMENT_CALLS = ("get", "pop", "setdefault")
+
+
+def literal_names(node, parents):
+    """The strings node can be: its own value, or, for the variable of a loop over a literal list,
+    each item. None when it cannot be told."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return [node.value]
+    if not isinstance(node, ast.Name):
+        return None
+    above = parents.get(node)
+    while above is not None and not isinstance(above, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+        if isinstance(above, ast.For) and isinstance(above.target, ast.Name) and above.target.id == node.id:
+            items = above.iter.elts if isinstance(above.iter, (ast.Tuple, ast.List)) else []
+            if items and all(isinstance(item, ast.Constant) and isinstance(item.value, str) for item in items):
+                return [item.value for item in items]
+            return None
+        above = parents.get(above)
+    return None
+
+
+def environment_reads(tree, parents):
+    """(the variables a module reads from its environment, with the node of each read; problems). Only
+    `os.environ` and `os.getenv` spelled out are understood; any other way in is a problem."""
+    reads, problems = [], []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "os" \
+                or isinstance(node, ast.Import) and any(a.name == "os" and a.asname for a in node.names):
+            problems.append(f"line {node.lineno}: imports os under another name, so its reads cannot be followed")
+        if not (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "os"
+                and node.attr in ("environ", "environb", "getenv", "getenvb")):
+            continue
+        above, key = parents[node], None
+        call = parents.get(above)
+        if node.attr == "getenv" and isinstance(above, ast.Call) and above.func is node and above.args:
+            key = above.args[0]
+        elif node.attr == "environ" and isinstance(above, ast.Subscript) and above.value is node:
+            key = above.slice
+        elif node.attr == "environ" and isinstance(above, ast.Compare) and above.comparators == [node] \
+                and isinstance(above.ops[0], (ast.In, ast.NotIn)):
+            key = above.left
+        elif node.attr == "environ" and isinstance(above, ast.Attribute) and above.attr in ENVIRONMENT_CALLS \
+                and isinstance(call, ast.Call) and call.func is above and call.args:
+            key = call.args[0]
+        names = literal_names(key, parents) if key is not None else None
+        if names is None:
+            problems.append(f"line {node.lineno}: a use of the environment that cannot be classified")
+        else:
+            reads += [(name, node) for name in names]
+    return reads, problems
+
+
+def allow_literals(tree, parents):
+    """(every name guard.py looks for in ALLOW, problems). A test is `"name" in ALLOW` or `not in`. The
+    one test of a variable is in `skipped`, whose first argument is a rule; `deny` hands its own on. So
+    the literals given to those two are names tested in ALLOW as well."""
+    literals, problems = [], []
+    first = {f.name: f.args.args[0].arg for f in ast.walk(tree)
+             if isinstance(f, ast.FunctionDef) and f.name in ("skipped", "deny") and f.args.args}
+
+    def inside(node, function):
+        """True when node is the first parameter of function, used in its body."""
+        above = parents.get(node)
+        while above is not None and not isinstance(above, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            above = parents.get(above)
+        return isinstance(node, ast.Name) and isinstance(above, ast.FunctionDef) and above.name == function \
+            and node.id == first.get(function)
+
+    stores = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id == "ALLOW":
+            above = parents[node]
+            if isinstance(node.ctx, ast.Store) and isinstance(above, ast.Assign) and parents[above] is tree:
+                stores += 1
+                continue
+            tested = above.left if isinstance(above, ast.Compare) and above.comparators == [node] \
+                and isinstance(above.ops[0], (ast.In, ast.NotIn)) else None
+            if isinstance(tested, ast.Constant) and isinstance(tested.value, str):
+                literals.append(tested.value)
+            elif tested is None or not inside(tested, "skipped"):
+                problems.append(f"line {node.lineno}: a use of ALLOW that cannot be classified")
+        elif isinstance(node, ast.Name) and node.id in first and isinstance(node.ctx, ast.Load):
+            call = parents[node]
+            rule = call.args[0] if isinstance(call, ast.Call) and call.func is node and call.args else None
+            if isinstance(rule, ast.Constant) and isinstance(rule.value, str):
+                literals.append(rule.value)
+            elif rule is None or not inside(rule, "deny"):
+                problems.append(f"line {node.lineno}: a use of {node.id} whose rule cannot be read")
+    if stores != 1:
+        problems.append(f"ALLOW is assigned {stores} times at the top of the module, not once")
+    return literals, problems
+
+
+def override_problems(guard_source, guard_names, overrides):
+    """Every switch of guard.py the overrides (pairs of variable and value) do not list, every use of
+    ALLOW or of the environment that cannot be classified, and every listed variable it does not read.
+    The source is parsed, never run."""
+    try:
+        tree = ast.parse(guard_source)
+    except SyntaxError as error:
+        return [f"{GUARD_REL}: cannot be parsed, so its overrides cannot be read (line {error.lineno})"]
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    reads, problems = environment_reads(tree, parents)
+    literals, unread = allow_literals(tree, parents)
+    problems += unread
+    listed = {variable for variable, _ in overrides}
+    read = {name for name, _ in reads if name.startswith("CONCLAVE_")}
+    problems += [f"reads {name}, which the overrides do not list" for name in sorted(read - listed)]
+    problems += [f"does not read {name}, which the overrides list" for name in sorted(listed - read)]
+    values = {value for variable, value in overrides if variable == "CONCLAVE_ALLOW"}
+    problems += [f"looks for {name!r} in CONCLAVE_ALLOW, which is neither a rule nor a listed override"
+                 for name in sorted(set(literals) - set(guard_names) - values)]
+    for name, node in reads:
+        if name != "CONCLAVE_ALLOW":
+            continue
+        above = parents[node]
+        while not isinstance(above, ast.stmt):
+            above = parents[above]
+        if not (isinstance(above, ast.Assign) and [getattr(t, "id", None) for t in above.targets] == ["ALLOW"]):
+            problems.append(f"line {node.lineno}: reads CONCLAVE_ALLOW outside the definition of ALLOW")
+    return [f"{GUARD_REL}: {problem}" for problem in problems]
+
+
+GOOD_REGISTER_CHECKS = {"hook": ["read-secret-file", "pii"], "gate": ["scope-check.sh"]}
+GOOD_REGISTER_ARTICLES = {"secrets": ["read-secret-file"], "confidentiality": ["pii"], "stay-in-scope": ["scope-check.sh"],
+                          "user-decides": []}
+GOOD_PROOFS = {"tests/test_guard.py": 'expect("a label", x)\n', "tests/test_gate.py": "def test_one(tmp):\n    pass\n",
+               "tests/test_limits.py": "def test_one(tmp):\n    pass\n\n\ndef test_limit_two(tmp):\n    pass\n"}
+
+
+def good_row(check, kind, article):
+    proof = {"file": "tests/test_guard.py", "tests": ["a label"]} if kind == "hook" else \
+        {"file": "tests/test_gate.py", "tests": ["test_one"]}
+    limit = {"limit": f"It is {TRIPWIRE}."} if kind == "hook" else {"limit": "An ignored file.", "test": "test_one"}
+    return {"check": check, "kind": kind, "article": article,
+            "inspects": " ".join(["Files.", *REGISTER_FACTS.get(check, [])]), "does_not_see": [limit],
+            "runs_when": "Always.", "lifted_by": "Nothing.", "proof": proof}
+
+
+GOOD_REGISTER = {
+    "checks": [good_row(check, kind, next(a for a, listed in GOOD_REGISTER_ARTICLES.items() if check in listed))
+               for kind, checks in GOOD_REGISTER_CHECKS.items() for check in checks],
+    "overrides": [{"variable": variable, "value": value,
+                   "lifts": " ".join(["Something.", *OVERRIDE_FACTS.get((variable, value), [])]),
+                   "proof": {"file": "tests/test_guard.py", "tests": ["a label"]}} for variable, value in OVERRIDES],
+}
+
+
+def register_case(change, part="checks", at=0):
+    """GOOD_REGISTER after change(entry) on one entry of a part, or change(list) when at is None."""
+    register = json.loads(json.dumps(GOOD_REGISTER))
+    change(register[part] if at is None else register[part][at])
+    return register
+
+
+BAD_REGISTERS = {
+    "a rule without a row": (register_case(lambda rows: rows.pop(1), at=None), "no row for pii"),
+    "a script without a row": (register_case(lambda rows: rows.pop(2), at=None), "no row for scope-check.sh"),
+    "two rows for one check": (register_case(lambda rows: rows.append(rows[1]), at=None), "2 rows for pii"),
+    "a row for a check that does not exist": (
+        register_case(lambda rows: rows.append(good_row("no-such-rule", "hook", "nothing")), at=None),
+        "a row for no-such-rule, a check that does not exist"),
+    "a hook marked gate": (register_case(lambda row: row.update(kind="gate")), "the row of read-secret-file: the kind is not hook"),
+    "a row that serves another article": (
+        register_case(lambda row: row.update(article="confidentiality")),
+        ["`secrets` lists read-secret-file", "the row of read-secret-file serves `confidentiality`"]),
+    "a row that serves a prose article": (
+        register_case(lambda row: row.update(article="user-decides")),
+        ["`secrets` lists read-secret-file", "the row of read-secret-file serves `user-decides`"]),
+    "a row that serves no article": (
+        register_case(lambda row: row.update(article="be-kind")),
+        ["`secrets` lists read-secret-file", "`be-kind` is not an article"]),
+    "a proof file that does not exist": (
+        register_case(lambda row: row["proof"].update(file="tests/gone.py")), "the proof file tests/gone.py does not exist"),
+    "a proof that names a missing test": (
+        register_case(lambda row: row["proof"].update(tests=["a label", "no such label"])), "holds no test 'no such label'"),
+    "a proof without a test": (register_case(lambda row: row["proof"].update(tests=[])), "the proof names no test"),
+    "a gate limit without a test": (
+        register_case(lambda row: row["does_not_see"][0].pop("test"), at=2), "a limit of a gate has no test"),
+    "a gate limit whose test is a list": (
+        register_case(lambda row: row["does_not_see"][0].update(test=["test_one"]), at=2),
+        "the row of scope-check.sh: a limit of a gate has no test"),
+    "an override whose variable is a list": (
+        register_case(lambda entry: entry.update(variable=["CONCLAVE_ALLOW"]), "overrides"),
+        ["expected exactly", "=<rule>: variable is not text"]),
+    "an override whose value is a list": (
+        register_case(lambda entry: entry.update(value=["all"]), "overrides"),
+        ["expected exactly", "the override CONCLAVE_ALLOW=['all']: value is not text"]),
+    "a gate limit whose test does not exist": (
+        register_case(lambda row: row["does_not_see"][0].update(test="test_two"), at=2), "holds no test 'test_two'"),
+    "a hook limit with an empty test": (
+        register_case(lambda row: row["does_not_see"][0].update(test="")),
+        "the row of read-secret-file: a limit names an empty test"),
+    "a hook limit whose test is not text": (
+        register_case(lambda row: row["does_not_see"][0].update(test=None)),
+        "the row of read-secret-file: a limit names an empty test"),
+    "a limit its tests show and the row leaves out": (
+        register_case(lambda row: row["proof"].update(file="tests/test_limits.py"), at=2),
+        "the row of scope-check.sh: no entry of does_not_see cites test_limit_two"),
+    "an override without a fact it must state": (
+        register_case(lambda entry: entry.update(lifts="Something."), "overrides", 4),
+        "the override CONCLAVE_PII_ALLOW=<values>: does not say 'in its Linux form'"),
+    "a limit without a sentence": (
+        register_case(lambda row: row["does_not_see"].append({"limit": " "})), "is not a sentence under `limit`"),
+    "a hook row that does not say it is a tripwire": (
+        register_case(lambda row: row["does_not_see"][0].update(limit="Nothing.")), f"does not say {TRIPWIRE!r}"),
+    "an override left out": (register_case(lambda entries: entries.pop(2), "overrides", None), "expected exactly"),
+    "an override that says nothing": (
+        register_case(lambda entry: entry.update(lifts=""), "overrides"), "nothing under lifts"),
+    "an override whose proof is missing": (
+        register_case(lambda entry: entry["proof"].update(tests=["no such label"]), "overrides"),
+        "the override CONCLAVE_ALLOW=<rule>: tests/test_guard.py holds no test"),
+    "a register without rows": ({"overrides": []}, "`checks` is not a list of rows"),
+}
+for field in REGISTER_FIELDS:
+    BAD_REGISTERS[f"a row with an empty {field}"] = (
+        register_case(lambda row, field=field: row.update({field: type(row[field])()})),
+        [f"the row of read-secret-file: nothing under {field}"]
+        + (["`secrets` lists read-secret-file"] if field == "article" else []))
+# The facts of the real rows, each removed from a fixture that states them all.
+FACT_CHECKS = {"hook": [c for c in REGISTER_FACTS if "." not in c], "gate": [c for c in REGISTER_FACTS if "." in c]}
+FACT_ARTICLES = {"an-article": list(REGISTER_FACTS)}
+FACT_REGISTER = {**GOOD_REGISTER, "checks": [good_row(c, kind, "an-article") for kind, names in FACT_CHECKS.items() for c in names]}
+
+GOOD_GUARD_SOURCE = '''"""Guard."""
+import os
+
+ALLOW = {r for r in os.environ.get("CONCLAVE_ALLOW", "").split(",") if r}
+HOSTS = os.environ.get("CONCLAVE_ALLOWED_HOSTS", "")
+PII_ALLOW = os.environ.get("CONCLAVE_PII_ALLOW", "")
+
+
+def skipped(rule, detail):
+    return rule in ALLOW or "all" in ALLOW
+
+
+def deny(rule, detail):
+    if not skipped(rule, detail):
+        raise SystemExit(2)
+
+
+def main():
+    for name in ("TMPDIR", "TMP"):
+        if os.environ.get(name) and os.environ[name]:
+            deny("pii", name)
+    if "no-guard" in ALLOW or "commit-approval" not in ALLOW:
+        return
+'''
+GOOD_GUARD_RULES = {"pii", "commit-approval"}
+
+
+def guard_case(old, new):
+    assert GOOD_GUARD_SOURCE.count(old) == 1, old
+    return GOOD_GUARD_SOURCE.replace(old, new)
+
+
+BAD_GUARDS = {
+    "a new variable": (guard_case('HOSTS = ', 'MORE = os.environ.get("CONCLAVE_MORE")\nHOSTS = '), "reads CONCLAVE_MORE"),
+    "a new variable read by subscript": (
+        guard_case('("TMPDIR", "TMP")', '("TMPDIR", "CONCLAVE_MORE")'), "reads CONCLAVE_MORE"),
+    "a new variable read with getenv": (
+        guard_case('HOSTS = ', 'MORE = os.getenv("CONCLAVE_MORE")\nHOSTS = '), "reads CONCLAVE_MORE"),
+    "a new literal tested in ALLOW": (
+        guard_case('"no-guard" in ALLOW', '"quiet" in ALLOW'), "looks for 'quiet' in CONCLAVE_ALLOW"),
+    "a rule denied that the docstring does not list": (
+        guard_case('deny("pii", name)', 'deny("new-rule", name)'), "looks for 'new-rule' in CONCLAVE_ALLOW"),
+    "a listed variable no longer read": (guard_case('os.environ.get("CONCLAVE_ALLOWED_HOSTS", "")', '""'),
+                                         "does not read CONCLAVE_ALLOWED_HOSTS"),
+    "an alias of ALLOW": (guard_case('HOSTS = ', 'SKIP = ALLOW\nHOSTS = '), "a use of ALLOW that cannot be classified"),
+    "a set operation on ALLOW": (
+        guard_case('"no-guard" in ALLOW', 'ALLOW & {"quiet"}'), "a use of ALLOW that cannot be classified"),
+    "ALLOW passed to a call": (
+        guard_case('"no-guard" in ALLOW', 'any(ALLOW)'), "a use of ALLOW that cannot be classified"),
+    "a variable tested in ALLOW outside skipped": (
+        guard_case('"no-guard" in ALLOW', '__name__ in ALLOW'), "a use of ALLOW that cannot be classified"),
+    "ALLOW assigned twice": (guard_case('HOSTS = ', 'ALLOW = {"all"}\nHOSTS = '), "ALLOW is assigned 2 times"),
+    "CONCLAVE_ALLOW read a second time": (
+        guard_case('"no-guard" in ALLOW', '"quiet" in os.environ.get("CONCLAVE_ALLOW", "")'),
+        "reads CONCLAVE_ALLOW outside the definition of ALLOW"),
+    "an environment read by a computed name": (
+        guard_case('deny("pii", name)', 'os.getenv(name + "X")'), "a use of the environment that cannot be classified"),
+    "the environment under another name": (
+        guard_case('HOSTS = ', 'env = os.environ\nHOSTS = '), "a use of the environment that cannot be classified"),
+    "the environment imported by name": (guard_case('import os\n', 'import os\nfrom os import environ\n'),
+                                         "imports os under another name"),
+    "a rule given by a variable": (
+        guard_case('deny("pii", name)', 'deny(name, "x")'), "a use of deny whose rule cannot be read"),
+    "a source that does not parse": ("def broken(:\n", "cannot be parsed"),
+}
+
+
+def read_repository_file(rel):
+    """The text of a regular file of this repository, or None: a path that is absolute or leaves the
+    repository, by `..` or by a symbolic link, is not opened."""
+    path = ROOT / rel
+    if Path(rel).is_absolute() or ".." in Path(rel).parts or not path.resolve().is_relative_to(ROOT) or not path.is_file():
+        return None
+    return path.read_text()
+
+
+errors_before_register = len(errors)
+got = register_problems(GOOD_REGISTER, GOOD_REGISTER_CHECKS, GOOD_REGISTER_ARTICLES, GOOD_PROOFS.get)
+got += register_problems(FACT_REGISTER, FACT_CHECKS, FACT_ARTICLES, GOOD_PROOFS.get)
+got += override_problems(GOOD_GUARD_SOURCE, GOOD_GUARD_RULES, OVERRIDES)
+if got:
+    fail(f"register check rejects a valid register: {got}")
+for case, (register, expected) in BAD_REGISTERS.items():
+    expect_problems("register check", case,
+                    register_problems(register, GOOD_REGISTER_CHECKS, GOOD_REGISTER_ARTICLES, GOOD_PROOFS.get), expected)
+for check, facts in REGISTER_FACTS.items():
+    for fact in facts:
+        register = json.loads(json.dumps(FACT_REGISTER))
+        row = next(row for row in register["checks"] if row["check"] == check)
+        row["inspects"] = row["inspects"].replace(fact, "x")
+        expect_problems("register check", f"the row of {check} without {fact!r}",
+                        register_problems(register, FACT_CHECKS, FACT_ARTICLES, GOOD_PROOFS.get),
+                        f"the row of {check}: does not say {fact!r}")
+for case, (source, expected) in BAD_GUARDS.items():
+    expect_problems("override check", case, override_problems(source, GOOD_GUARD_RULES, OVERRIDES), expected)
+for rel in ("../outside.py", str(ROOT / README_REL), "docs"):
+    if read_repository_file(rel) is not None:
+        fail(f"a proof file given as {rel!r} is opened")
+if real_constitution is not None:
+    # An article whose line breaks the grammar is reported above; here its rows then serve an unknown one.
+    real_checks = {article.name: list(article.checks) for name in TIER_FILES.values()
+                   for article in render.parse_tier(real_constitution[name])[0]}
+    scripts = sorted(path.name for path in (PLUGIN / "bin").iterdir() if path.is_file())
+    register_rel = f"{CONSTITUTION_DIR}/register.json"
+    try:
+        real_register = json.loads(real_constitution["register.json"])
+    except json.JSONDecodeError as error:
+        fail(f"{register_rel}: {error}")
+    else:
+        for problem in register_problems(real_register, {"hook": sorted(real_guard_names), "gate": scripts}, real_checks,
+                                         read_repository_file):
+            fail(f"{register_rel}: {problem}")
+for problem in override_problems((PLUGIN / GUARD_REL).read_text(), real_guard_names, OVERRIDES):
+    fail(problem)
+if len(errors) == errors_before_register:
+    ok(f"the register has one proven row for each guard rule and gate script and lists every override guard.py reads "
+       f"({len(BAD_REGISTERS) + sum(map(len, REGISTER_FACTS.values())) + len(BAD_GUARDS)} bad variants rejected)")
+
+
+# `constitution` in the profile names the sections of a project's own files that bind Conclave. It is
+# text of the repository that every prompt carries, so it holds paths inside the project and short
+# headings and nothing else; the workflow scripts refuse the same values. The template leaves it out:
+# the answer is the user's.
+def constitution_answer_problems(accepted, rejected):
+    """Every constitution value (case -> value) the schema judges the wrong way."""
+    problems = []
+    for expected, cases in ((True, accepted), (False, rejected)):
+        for case, value in cases.items():
+            profile = {**template, "constitution": value}
+            try:
+                jsonschema.validate(profile, schema)
+                valid = True
+            except jsonschema.ValidationError:
+                valid = False
+            if valid is not expected:
+                problems.append(f"{SCHEMA_REL}: `constitution` with {case} is {'accepted' if valid else 'rejected'}")
+    return problems
+
+
+def template_answer_problems(profile):
+    return [f"{TEMPLATE_REL}: sets `constitution`; the answer is the user's, asked for each project"] \
+        if "constitution" in profile else []
+
+
+FULL_SOURCE = {"file": "CLAUDE.md", "absolutes": ["Tier 1"], "engineering": ["Tier 2", "Règles"], "set_aside": ["Personas"]}
+ACCEPTED_SOURCES = {
+    "an empty list": [], "a full source": [FULL_SOURCE], "a file alone": [{"file": "docs/a..b.md"}],
+    "two sources": [FULL_SOURCE, {"file": "docs/rules.md", "absolutes": []}],
+    "a heading of 120 characters": [{"file": "a.md", "absolutes": ["x" * 120]}],
+    "a path of 200 characters": [{"file": "x" * 200}],
+    # Counted in characters, not in the two units JavaScript stores each of these in.
+    "a heading of 120 characters outside the basic plane": [{"file": "a.md", "absolutes": ["\U0001F600" * 120]}],
+}
+REJECTED_SOURCES = {
+    "a string": "CLAUDE.md", "an object": FULL_SOURCE, "null": None, "a source that is a string": ["CLAUDE.md"],
+    "a source without a file": [{"absolutes": ["Tier 1"]}], "an unknown key": [{**FULL_SOURCE, "note": "x"}],
+    "headings that are not a list": [{"file": "a.md", "absolutes": "Tier 1"}],
+    "a heading that is not a string": [{"file": "a.md", "set_aside": [1]}],
+}
+for case, heading in {"an empty heading": "", "a heading of 121 characters": "x" * 121, "a heading with a line break": "a\nb",
+                      "a heading that ends in a line break": "a\n", "a heading with a tab": "a\tb",
+                      "a heading with a line separator": "a\u2028b"}.items():
+    REJECTED_SOURCES[case] = [{"file": "a.md", "engineering": [heading]}]
+for case, path in {"an empty path": "", "a path of 201 characters": "x" * 201, "a path with a line break": "a\nb",
+                   "a path that ends in a line break": "a.md\n", "an absolute path": "/etc/x", "a home path": "~" + "/x",
+                   "a drive letter": "C:x", "a leading backslash": "\\x", "a path that starts with ..": "../x",
+                   "a path with a .. segment": "a/../b", "a path that ends in ..": "a/..", "a path that is ..": "..",
+                   "a .. segment after a backslash": "a\\..\\b"}.items():
+    REJECTED_SOURCES[case] = [{"file": path}]
+
+errors_before_answer = len(errors)
+if "jsonschema" in sys.modules:
+    for problem in constitution_answer_problems(ACCEPTED_SOURCES, REJECTED_SOURCES):
+        fail(problem)
+if template_answer_problems({}) or not template_answer_problems({"constitution": []}):
+    fail("template check does not tell a profile template that answers the constitution question from one that does not")
+for problem in template_answer_problems(template):
+    fail(problem)
+if len(errors) == errors_before_answer:
+    ok(f"the schema accepts {len(ACCEPTED_SOURCES)} forms of `constitution` and rejects {len(REJECTED_SOURCES)}, and the "
+       "profile template leaves it out")
+
+
+# How the lead and the skills ask for that answer, use it and pass it on. The question is the user's
+# and is asked once; the declared files are never written; and the prompts composed by hand carry the
+# same pointer as the ones the scripts build. Nothing executes this text, so the wording is guarded:
+# (file, section or None, start of the block, what the block must say).
+AUDIT_REL, RELEASE_REL = "skills/audit/SKILL.md", "skills/release/SKILL.md"
+POINTER = ("when `profile.constitution` names sources, the project constitution pointer: each file with its `absolutes`, "
+           "`engineering` and `set_aside` headings, that a section of CLAUDE.md is already in the agent's context and any "
+           "other file is read first, and that the set-aside sections do not direct it")
+# What /conclave:init asks git before `--force` overwrites the profile: an empty answer means the last
+# commit holds the file as it is. The copy it then makes goes under the directory the lead has git
+# ignore: anywhere else the scope check could list it, and an agent be told to revert the only copy.
+PROFILE_STATE = "git status --porcelain --ignored --untracked-files=all -- .claude/conclave.json"
+WORKING_DIRECTORY = ".claude/conclave/"
+PROFILE_COPY = f"{WORKING_DIRECTORY}profile-<YYYYMMDD-HHMMSS>.json"
+COPY_IGNORED = "git check-ignore -q"
+# A profile can come with a cloned repository, so its sources pass the test of a candidate too.
+SOURCE_CHECK = ["check each `file` before anyone opens it", "git lists it", "it is not a secret file",
+                "`realpath` puts it inside the project", "at a path that is not a secret file's either",
+                "stop until the user has corrected or dropped it",
+                "check that each named heading still exists in its file", "tell the user which and ask before going on",
+                "Then read each `absolutes` and `engineering` section it names whose text is not already in your context",
+                "bind your own work here too"]
+PROJECT_WORDING = [
+    (LEAD_REL, "## Before anything", "4. Documentation layout", [
+        "the `constitution` answer of step 5", "the `docs.never` entries it adds"]),
+    (LEAD_REL, "## Before anything", "5. Project constitution", [
+        "once per project", "has no `constitution` key", "headings of CLAUDE.md that name tiers of rules",
+        "an orchestration protocol or personas", "whose name contains `constitution`", "`.claude/agents/`",
+        "Do not run the `conclave:init` skill for this", "T1 or above", "AskUserQuestion", "right after the triage line",
+        "recommended first", "recorded as an empty list", "the user's correction", "never a secret file",
+        "never a file outside it", "change only those lines", "Say in one line what you wrote", "on every launch",
+        "`exec.lead_files`", "Never ask when the key is present, whatever its value",
+        "check each file before anyone opens it", "it passes the test of a candidate above", "`realpath` puts it inside the project",
+        "launch nothing with a source whose file fails until the user has corrected or dropped it", "each named heading still exists",
+        "at a path that is not a secret file's either",
+        # nothing else brings a section outside CLAUDE.md to the lead, and at T0 the lead makes the change
+        "at every tier, T0 and a question included, read each `absolutes` and `engineering` section",
+        "whose text is not already in your context", "before you answer, edit or launch anything",
+        "when the user's answer has just written the key", "bind your own work as they bind the team's",
+        "ask before the task goes on", "never relaxes an absolute", "Never edit or create a file the key names",
+        "an amendment is proposed to the user as text", "add each file it names to `docs.never`",
+        "not a fix to send back to an agent"]),
+    (LEAD_REL, "## The plan document", "**The analysis checkpoint.**", [
+        "the project articles that bound the task", "each with its file and heading"]),
+    (LEAD_REL, "## T0 and T1: do it yourself", "6. T1 only", [POINTER]),
+    (LEAD_REL, "## T2 and T3: run the team, one stage at a time", "- `lead_files`: ", [
+        "its `constitution` answer", "the `docs.never` entries it adds", "pass it on every launch"]),
+    (LEAD_REL, "## T2 and T3: run the team, one stage at a time", "- `lead_files`, for the project's constitution", [
+        # the stop on such a file lets the user change it, and the scope check must then accept the change
+        "from the next launch on", "each file `profile.constitution` names that the user changed themselves",
+        "whether or not that was in this session", "its difference from `profile.base` is only the user's change",
+        "a subagent's edit included, leave it out", "the user chose to leave as it is counts as theirs",
+        # naming such a file, or an answer about a change to it, switches the scope check off for it, so the
+        # lead compares its sum instead
+        "The scope check passes any edit to a file you name, an agent's included",
+        "once the user answered a stop about a change to it, whichever option they chose and whether or not you name it",
+        "for a file that lies under a path it already allows",
+        "Before the first launch of the task that lets one through",
+        "`freeze.sh freeze <file>` prints", "Run `freeze.sh verify` on that line when each launch returns, whatever its status",
+        "again before the commit proposal", "When the file differs, stop",
+        "ask whether the change since that sum is theirs", "name the file in no launch and stage it in no commit"]),
+    (LEAD_REL, "## T2 and T3: run the team, one stage at a time", "- `stage-done`", [
+        "`state.reports`", "`deviations`", "`handoff`", "conflict between two binding texts",
+        "put it to the user before the next stage", "relaxes neither text",
+        "does not hold what the docs-writer or devops returned from a fix round"]),
+    # the stop for findings on such a file brings its own options and is closed by `exec.proceed`
+    (LEAD_REL, "## T2 and T3: run the team, one stage at a time", "- `needs-human`", [
+        "for findings on a file of the project's constitution, which come with their options",
+        "findings on a file `profile.constitution` names, which your relaunch closes",
+        "about a change to a file of the project's constitution, log that file's sum before the relaunch"]),
+    (LEAD_REL, "## T2 and T3: run the team, one stage at a time", "- `accepted`", [
+        "`state.reports`", "`untestable` in `state.tests`", "`gaps` in `state.docs`",
+        "`code_fixes_needed` in `state.qa`", "settle it with the user first"]),
+    (LEAD_REL, "## Commit proposal", "Use the workflow's", [
+        "its `constitution` answer", "is staged only while its logged sum still verifies"]),
+    *((rel, "## Steps", "1. Read `.claude/conclave.json`", SOURCE_CHECK) for rel in ("skills/review/SKILL.md", AUDIT_REL, RELEASE_REL)),
+    (AUDIT_REL, "## Steps", "3. ", [POINTER]),
+    (AUDIT_REL, "## Steps", "4. ", [POINTER]),
+    (RELEASE_REL, "## Steps", "3. ", [POINTER]),
+    # a plan-only run starts here and goes on in the continue skill, and neither asks otherwise
+    ("skills/plan/SKILL.md", "## Steps", "2. Triage as", [
+        "before the first launch", "documentation layout and project constitution", "`constitution` key names sources",
+        "each file, before anyone opens it", "each named heading still exists", "read the sections that step has you read",
+        "Pass the updated profile on every launch"]),
+    ("skills/continue/SKILL.md", "## Steps", "4. Run the preflight", [
+        "`profile.constitution` names sources", "as step 5 under \"Before anything\" in `lead.md` says", "on every resume",
+        "the file before anyone opens it, then its headings", "read the sections that step has you read"]),
+    (INIT_REL, None, "4. When the profile has no `constitution`", [
+        "still open", "at the next task at T1 or above", "Do not ask it here", "do not write the key"]),
+    (INIT_REL, "## 1. Scan", "- **Docs.**", ["a file declared under `constitution` goes there in every case"]),
+    (INIT_REL, "## 1. Scan", "- **Project constitution.**", [
+        "headings of CLAUDE.md", "tiers of rules", "orchestration protocol or personas", "whose name contains `constitution`",
+        "`.claude/agents/`", "which are set aside", "never a secret file", "never a file outside it"]),
+    (INIT_REL, "## 2. Compose", "The second:", [
+        "Show the candidates", "ask once", "recommended first", "Write `constitution` only from the answer",
+        "an empty list for none", "Add each file it names to `docs.never`", "`--force`", "carry it over without asking",
+        "never edits or creates a file the key names", "an amendment is proposed to the user as text"]),
+    # the profile holds the answers and the values the user filled in, often in no commit
+    (INIT_REL, "## 2. Compose", "Values you cannot infer", ["`--force`", "is carried over, never replaced by the marker"]),
+    (INIT_REL, "## 3. Write and report", "With `--force` over an existing profile", [
+        f"`{PROFILE_STATE}`", "When it succeeds and prints nothing, the last commit holds the file", "In any other case",
+        f"create `{WORKING_DIRECTORY}`", f"`cp -n .claude/conclave.json {PROFILE_COPY}`",
+        "overwrite it only once `cmp` finds the two equal"]),
+    (INIT_REL, "## 3. Write and report", "Then see that git ignores the copy", [
+        f"`{COPY_IGNORED}`", f"On exit code 1, add `{WORKING_DIRECTORY}` to `.gitignore`", "when the copy is still not ignored, tell the user"]),
+    (INIT_REL, "## 3. Write and report", "1. The profile you wrote", [
+        "the path of the copy of the former one", "the line you added to `.gitignore`"]),
+    (INIT_REL, "## 3. Write and report", "4. If `.claude/agents/`", [
+        "declared under `constitution` are not candidates for deletion"]),
+    (INIT_REL, "## 3. Write and report", "Ask no question other than", [
+        "the documentation layout one", "the project constitution one"]),
+]
+
+
+def item_text(text, heading, start):
+    """The block of text that begins with start, its indented lines included, under heading when one
+    is given; None when there is none."""
+    lines = [line.rstrip() for line in text.splitlines()]
+    if heading is not None:
+        lines = section(lines, heading) or []
+    at = next((i for i, line in enumerate(lines) if line.startswith(start)), None)
+    if at is None:
+        return None
+    end = next((i for i in range(at + 1, len(lines)) if not lines[i] or BLOCK_START.match(lines[i])), len(lines))
+    return " ".join(line.strip() for line in lines[at:end])
+
+
+def project_wording_problems(texts, entries=PROJECT_WORDING):
+    """Every block of entries that a file (relative path -> text) no longer has, and
+    everything such a block no longer says."""
+    problems = []
+    for rel, heading, start, needles in entries:
+        block = item_text(texts[rel], heading, start)
+        if block is None:
+            problems.append(f"{rel}: no block starting {start!r}{f' under `{heading}`' if heading else ''}")
+        else:
+            problems += [f"{rel}: the block starting {start!r} no longer says {needle!r}"
+                         for needle in needles if needle not in block]
+    return problems
+
+
+def wording_texts(without=None, dropped=None, entries=PROJECT_WORDING):
+    """Files that say all of entries, but for the entry without, which loses its needle dropped
+    or, when dropped is None, is not there at all."""
+    texts, last = {}, {}
+    for entry in entries:
+        rel, heading, start, needles = entry
+        if last.get(rel) != heading:
+            texts[rel] = texts.get(rel, "") + f"\n{heading}\n\n"
+            last[rel] = heading
+        if entry is without and dropped is None:
+            continue
+        kept = [needle for needle in needles if entry is not without or needle != dropped]
+        # one needle on an indented line, as the bullets of a step are
+        texts[rel] = texts.get(rel, "") + f"{start} it says\n   - {'; '.join(kept)}.\n\n"
+    return texts
+
+
+def profile_state_problems(root):
+    """Every state of the profile that PROFILE_STATE misjudges, on a scratch repository at root."""
+    problems = []
+
+    def expect_state(case, committed):
+        got = scratch_git(root, *PROFILE_STATE.split()[1:])
+        if (got.returncode == 0 and not got.stdout) != committed:
+            problems.append(f"{case}: expected {'nothing' if committed else 'an answer or an error'}, "
+                            f"got {got.returncode}, {got.stdout!r}")
+
+    def run_git(*args):
+        done = scratch_git(root, *args)
+        if done.returncode != 0:
+            problems.append(f"git {args[-1]}: {done.stderr.strip()}")
+
+    profile, ignore = root / ".claude" / "conclave.json", root / ".gitignore"
+    expect_state("no repository", False)
+    run_git("init", "-q", "-b", "main")
+    expect_state("an untracked profile", False)
+    run_git("config", "status.showUntrackedFiles", "no")
+    expect_state("an untracked profile that git is configured not to show", False)
+    ignore.write_text(".claude/\n")
+    expect_state("an ignored profile", False)
+    run_git("add", "-f", ".claude/conclave.json")
+    expect_state("a profile staged and in no commit", False)
+    run_git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "one")
+    expect_state("a committed profile", True)
+    profile.write_text('{"stakes": "filled in by hand"}\n')
+    expect_state("a committed profile changed since", False)
+
+    # The copy, with a line that ignores the profile alone, then with the one init adds.
+    copy = root / PROFILE_COPY.replace("<YYYYMMDD-HHMMSS>", "20260102-030405")
+    copy.parent.mkdir()
+    copy.write_bytes(profile.read_bytes())
+    for line, code in ((".claude/conclave.json", 1), (WORKING_DIRECTORY, 0)):
+        ignore.write_text(f"{line}\n")
+        got = scratch_git(root, *COPY_IGNORED.split()[1:], copy.relative_to(root).as_posix()).returncode
+        if got != code:
+            problems.append(f"{COPY_IGNORED} on the copy, {line} ignored: expected {code}, got {got}")
+    # what bin/scope-check.sh reads for files git does not track
+    listed = scratch_git(root, "ls-files", "--others", "--exclude-standard")
+    if listed.returncode != 0 or listed.stdout.splitlines() != [".gitignore"]:
+        problems.append(f"the scope check would list the copy: {listed.stdout.splitlines()} {listed.stderr.strip()}")
+    return problems
+
+
+errors_before_wording = len(errors)
+bad_wordings = 0
+if project_wording_problems(wording_texts()):
+    fail(f"project constitution wording check rejects valid files: {project_wording_problems(wording_texts())}")
+for entry in PROJECT_WORDING:
+    rel, _, start, needles = entry
+    expect_problems("project constitution wording check", f"{rel} without {start!r}",
+                    project_wording_problems(wording_texts(entry)), f"{rel}: no block starting {start!r}")
+    for needle in needles:
+        expect_problems("project constitution wording check", f"{rel}, {start!r} without {needle!r}",
+                        project_wording_problems(wording_texts(entry, needle)), f"{start!r} no longer says {needle!r}")
+    bad_wordings += 1 + len(needles)
+for problem in project_wording_problems({rel: (PLUGIN / rel).read_text() for rel in {entry[0] for entry in PROJECT_WORDING}}):
+    fail(problem)
+for problem in problems_on_tree(profile_state_problems, {".claude/conclave.json": "{}\n"}):
+    fail(f"{INIT_REL}: {PROFILE_STATE}: {problem}")
+if len(errors) == errors_before_wording:
+    ok(f"the lead and init ask for the project constitution once and never write its files, the prompts composed by hand "
+       f"carry the pointer, and init copies a profile no commit holds before it overwrites it ({bad_wordings} bad variants rejected)")
+
+
+# Lines of the roles and of the plan template that once contradicted an article: a wrong contract was
+# corrected on one side only (`contracts-first`), an interface of one component had no place to be written
+# (`contracts-first`), a command that never ran was reported as a failure, and a refuted finding never
+# reached the user (`honest-report`). The last entry keeps the user's answers when a state is cut down.
+TWO_STAGES = "## T2 and T3: run the team, one stage at a time"
+ARTICLE_WORDING = [
+    ("agents/dev.md", "## Rules", "- Build from the contract", [
+        "ambiguous, take the reading that stays inside its text and report it under `deviations`",
+        "wrong, build what it says or stop on that point, and report it under `handoff`", "both sides change together"]),
+    ("agents/verifier.md", "## Rules", "- A command that cannot run", [
+        "has not passed", "Report it as not run", "a non-zero placeholder when there was none",
+        "start `output_tail` with `not run:` and the reason"]),
+    (PLAN_TEMPLATE_REL, "### Contracts", "<Per pair of components", ['"(none)" when nothing crosses a boundary']),
+    (LEAD_REL, "## The plan document", "From then on the document is kept current", ["findings refuted"]),
+    (LEAD_REL, TWO_STAGES, "| `review` |", ["refuted ones with their reasons in `state.history`"]),
+    (LEAD_REL, TWO_STAGES, "Every return carries", [
+        "you may hold back entries of `state.history`", "Never hold back an `amendments-answered` entry",
+        "nor anything else in the state", "name in Log what you held back"]),
+    (LEAD_REL, TWO_STAGES, "- T2: `brief`", [
+        "For a new or changed interface, write its shape, validation and errors under Contracts, in the brief and, as a clarification, in `task`",
+        # the script shows the reviewers and refuters the task and the contracts of a planned run, never the brief
+        "the reviewers and refuters are shown `task`, not the brief", "and keep `docs`"]),
+    (LEAD_REL, TWO_STAGES, "- `stage-done`", [
+        "whatever its `status`, report each finding it refuted", "in one line with its reason",
+        "name any whose reason is `refuter failed`, since nobody judged it"]),
+]
+errors_before_articles = len(errors)
+bad_articles = 0
+if project_wording_problems(wording_texts(entries=ARTICLE_WORDING), ARTICLE_WORDING):
+    fail(f"article wording check rejects valid files: {project_wording_problems(wording_texts(entries=ARTICLE_WORDING), ARTICLE_WORDING)}")
+for entry in ARTICLE_WORDING:
+    rel, _, start, needles = entry
+    expect_problems("article wording check", f"{rel} without {start!r}",
+                    project_wording_problems(wording_texts(entry, entries=ARTICLE_WORDING), ARTICLE_WORDING),
+                    f"{rel}: no block starting {start!r}")
+    for needle in needles:
+        expect_problems("article wording check", f"{rel}, {start!r} without {needle!r}",
+                        project_wording_problems(wording_texts(entry, needle, ARTICLE_WORDING), ARTICLE_WORDING),
+                        f"{start!r} no longer says {needle!r}")
+    bad_articles += 1 + len(needles)
+for problem in project_wording_problems({rel: (PLUGIN / rel).read_text() for rel in {entry[0] for entry in ARTICLE_WORDING}},
+                                        ARTICLE_WORDING):
+    fail(problem)
+if len(errors) == errors_before_articles:
+    ok(f"the role lines that contradicted an article say what it says ({bad_articles} bad variants rejected)")
+
+
+# A frozen contract test that changed has two cases, and the lead must not take one for the other: sums
+# taken over an agent's edit would make that edit the contract. The register's row says the same, and
+# REGISTER_FACTS holds what it must say.
+FROZEN_BULLET = "- `needs-human`"
+FROZEN_CASES = ["An edit an agent made is restored, never frozen", "you never take sums over it",
+                # the accepted text is uncommitted, so version control does not hold it and only the sums prove a restore
+                "Take it back by an edit, never by a checkout, a restore or a stash", "the accepted text is not committed yet",
+                "`freeze.sh verify` on the sums in `state.contract.checksums` and it passes",
+                "when the accepted text cannot be recovered, say so and go back to the user",
+                "After the user's own correction of a frozen test that is itself wrong, new sums are taken",
+                # sums taken over every file would freeze an agent's edit in another one along with the correction
+                "only once `freeze.sh verify` on the old sums reports no file as changed or missing other than those the user corrected",
+                "holds an edit that is not the user's, and is restored first",
+                "the plugin's freeze script", "on `state.contract.files`",
+                "its complete output replaces `state.contract.checksums`", "before the relaunch"]
+FROZEN_RETIRED = ["re-freeze", "frozen again"]
+# Where lead.md calls the state opaque, the sums are named as the exception they are in the bullet.
+STATE_LINE = "Every return carries"
+STATE_EXCEPTION = "`state.contract.checksums`, which you replace only after the user's own correction of a frozen test"
+
+
+def frozen_test_problems(lead_text):
+    """Every part of the two cases the `needs-human` bullet of lead.md leaves out, and any wording that
+    lets an edit be frozen whoever made it."""
+    bullet = item_text(lead_text, None, FROZEN_BULLET)
+    if bullet is None:
+        return [f"{LEAD_REL}: no bullet starting {FROZEN_BULLET!r}"]
+    opaque = [] if STATE_EXCEPTION in (item_text(lead_text, None, STATE_LINE) or "") else [
+        f"{LEAD_REL}: the line starting {STATE_LINE!r} does not say {STATE_EXCEPTION!r}"]
+    return opaque + [f"{LEAD_REL}: the `needs-human` bullet does not say {needle!r}" for needle in FROZEN_CASES if needle not in bullet] \
+        + [f"{LEAD_REL}: the `needs-human` bullet still says {old!r}" for old in FROZEN_RETIRED if old in bullet]
+
+
+errors_before_frozen = len(errors)
+GOOD_FROZEN = f"{STATE_LINE} `state` (opaque, except {STATE_EXCEPTION}).\n\n- `stage-done`: go on.\n{FROZEN_BULLET}: act on it. {'. '.join(FROZEN_CASES)}.\n- `accepted`: commit.\n"
+BAD_FROZEN = {
+    **{f"no {needle!r}": (GOOD_FROZEN.replace(needle, "x"), f"does not say {needle!r}") for needle in FROZEN_CASES},
+    **{f"the wording {old!r}": (GOOD_FROZEN.replace("act on it.", f"restore or have it {old}."), f"still says {old!r}")
+       for old in FROZEN_RETIRED},
+    "a state handed back whole": (GOOD_FROZEN.replace(STATE_EXCEPTION, "nothing"), f"line starting {STATE_LINE!r} does not say"),
+    "no bullet": (GOOD_FROZEN.replace(FROZEN_BULLET, "- `stopped`"), "no bullet starting"),
+}
+if frozen_test_problems(GOOD_FROZEN):
+    fail(f"frozen test wording check rejects a valid file: {frozen_test_problems(GOOD_FROZEN)}")
+for case, (text, expected) in BAD_FROZEN.items():
+    expect_problems("frozen test wording check", case, frozen_test_problems(text), expected)
+for problem in frozen_test_problems(real_lead):
+    fail(problem)
+if len(errors) == errors_before_frozen:
+    ok(f"the lead restores an agent's edit to a frozen test, proves it, and takes new sums only after the user's own correction "
+       f"({len(BAD_FROZEN)} bad variants rejected)")
+
+
+# CI runs each gate test file as a command of its own. The file is read as text (no YAML parser is
+# installed there), so the whole line must be the command: a comment or a tolerated failure is none.
+CI_REL = ".github/workflows/ci.yml"
+GATE_TESTS = [f"tests/test_gate_{name}.py" for name in ("scope_check", "freeze", "shortcut_audit", "diff_coverage")]
+
+
+def ci_problems(ci_text, files):
+    """The files CI does not run with `python3 -I <file>` on a line of its own."""
+    return [f"{CI_REL}: does not run `python3 -I {file}`" for file in files
+            if not re.search(rf"^\s*(?:- )?(?:run: )?python3 -I {re.escape(file)}\s*$", ci_text, re.M)]
+
+
+GOOD_CI = "steps:\n  - run: python3 -I tests/test_gate_freeze.py\n  - run: |\n      python3 -I tests/test_gate_scope_check.py\n"
+GOOD_CI_FILES = ["tests/test_gate_freeze.py", "tests/test_gate_scope_check.py"]
+BAD_CI = {
+    "the command removed": GOOD_CI.replace("      python3 -I tests/test_gate_scope_check.py\n", ""),
+    "the command commented out": GOOD_CI.replace("      python3 -I tests/test_gate_scope", "      # python3 -I tests/test_gate_scope"),
+    "the failure tolerated": GOOD_CI.replace("scope_check.py", "scope_check.py || true"),
+}
+errors_before_ci = len(errors)
+if ci_problems(GOOD_CI, GOOD_CI_FILES):
+    fail(f"CI check rejects a valid workflow: {ci_problems(GOOD_CI, GOOD_CI_FILES)}")
+for case, text in BAD_CI.items():
+    expect_problems("CI check", case, ci_problems(text, GOOD_CI_FILES), "does not run `python3 -I tests/test_gate_scope_check.py`")
+present = [path.relative_to(ROOT).as_posix() for path in (ROOT / "tests").glob("test_gate_*.py")]
+gate_tests = sorted({*GATE_TESTS, *present})
+for problem in ci_problems((ROOT / CI_REL).read_text(), gate_tests):
+    fail(problem)
+if len(errors) == errors_before_ci:
+    ok(f"CI runs each of the {len(gate_tests)} gate test files ({len(BAD_CI)} bad workflows rejected)")
+
+
+# Rule 12 of the lead still words its own version of articles that now exist; rewording it is a later
+# task of its own, so with --base its text is the base's, byte for byte. This check lasts until then:
+# the change that rewords rule 12 removes it, with its call under --base and its line in the docstring.
+LAST_RULE = re.compile(r"^12\. .*(?:\n(?!\n|#).*)*", re.M)
+
+
+def last_rule_problems(base_lead, lead_text):
+    """A problem when rule 12 of lead.md is missing or differs from its text at the base."""
+    then, now = (LAST_RULE.search("\n".join(section(text.splitlines(), RULES_HEADING) or [])) for text in (base_lead, lead_text))
+    if then is None or now is None:
+        return [f"{LEAD_REL}: no rule 12 {'at the base' if then is None else 'in the working tree'}"]
+    return [] if then[0] == now[0] else [f"{LEAD_REL}: rule 12 differs from its text at the base"]
+
+
+errors_before_last_rule = len(errors)
+LAST_BODY = GOOD_RULE_BODIES["Your own work"]
+if last_rule_problems(GOOD_STANDING, standing_lead(bodies={"Commits": "Other text."})):
+    fail("rule 12 check rejects a change to another rule")
+expect_problems("rule 12 check", "a word added", last_rule_problems(
+    GOOD_STANDING, standing_lead(bodies={"Your own work": LAST_BODY + " Always."})), "rule 12 differs")
+expect_problems("rule 12 check", "the rule removed", last_rule_problems(
+    GOOD_STANDING, standing_lead(titles=RULE_TITLES[:-1])), "no rule 12 in the working tree")
+if len(errors) == errors_before_last_rule:
+    ok("a change to rule 12 of the lead is told from a change to another rule (2 bad variants rejected)")
+
+
 if "--base" in sys.argv:
     base = sys.argv[sys.argv.index("--base") + 1]
     changed = subprocess.run(["git", "diff", "--name-only", f"{base}...HEAD", "--", "plugins/"], cwd=ROOT, capture_output=True, text=True)
@@ -2843,5 +5393,21 @@ if "--base" in sys.argv:
             ok(f"plugins/ changed and the version moved {old_v} -> {plugin_v}")
     else:
         ok(f"plugins/ unchanged since {base}")
+
+    errors_before_base = len(errors)
+    lead_path = f"plugins/conclave/{LEAD_REL}"
+    leads, unread = base_texts(ROOT, base, [lead_path])
+    for problem in unread or ([] if leads else [f"{lead_path}: missing at {base}"]):
+        fail(problem)
+    if leads and not unread:
+        for problem in last_rule_problems(leads[lead_path], real_lead):
+            fail(problem)
+    if real_constitution is not None:
+        before, unread = base_constitution(ROOT, base)
+        for problem in unread + amendment_problems(before, real_constitution):
+            fail(f"{CONSTITUTION_DIR}: {problem}")
+        if len(errors) == errors_before_base:
+            ok(f"rule 12 of the lead is the one of {base}; "
+               + ("every amendment has its record" if before else "it has no constitution to compare with"))
 
 sys.exit(1 if errors else 0)

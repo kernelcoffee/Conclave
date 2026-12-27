@@ -15,11 +15,33 @@ with (`CONCLAVE_ALLOW=rule,rule`, `CONCLAVE_ALLOWED_HOSTS=host,host`,
 | `send-data-out` | request bodies, uploads, pipes into `curl`/`wget`, `scp`/`rsync`/`nc` to hosts outside localhost, private ranges and `CONCLAVE_ALLOWED_HOSTS`; any request carrying a literal credential (curl arguments and WebFetch URLs are read as outbound text: only a call, member path, index, environment lookup or placeholder passes) |
 | `subagent-no-git` | `git commit`, `push` or `tag` from a subagent |
 | `protect-history` | push to the default branch, force or delete pushes, `reset --hard`, amend or rebase of pushed commits, `branch -D`, reflog or gc pruning |
-| `destructive-command` | `rm -r` outside the project or on its root, `sudo`, `git clean -f`, wholesale `checkout --`/`restore .`, `stash drop`, `git config --global`, global package installs, writes to home config or system directories, piping downloads into a shell |
+| `destructive-command` | `rm -r` outside the project or on its root, `su`, `git clean -f`, wholesale `checkout --`/`restore .` (the command behind `sudo` or `doas` is judged, and `sudo` itself is not denied), `stash drop`, `git config --global`, global package installs, writes to home config or system directories, piping downloads into a shell |
 | `stay-in-project` | Write/Edit or a writing shell command outside the project directory (temp dirs, the scratchpad and `~/.claude` are allowed) |
 | `no-secret-in-output` | a subagent hand-back or a final message that contains a secret-looking value; the author is sent back to rewrite it (inline code spans and unlabelled or language-labelled fences count as source, so illustrative code passes; see below) |
 | `commit-approval` | nothing is blocked: `git commit`, `push`, `tag` and publishing `gh` commands (pr, issue, release, gist) from the main session always raise a permission prompt, even in auto mode; set `CONCLAVE_ALLOW=commit-approval` when you want the session to commit on its own |
 | `pii` | personal or identifiable information in written files, staged changes, commit messages, `gh` text or data sent out: email addresses, phone numbers, home-directory paths naming a user, card, IBAN or national id numbers, and this machine's own git name, git email and home path. Placeholders (`user@example.com`, `/home/user`, `noreply` addresses) pass; `LICENSE`, `AUTHORS`, `CODEOWNERS` and similar files are exempt, and so are the author, maintainer, contributor and owner fields of `plugin.json`, `marketplace.json`, `package.json`, `pyproject.toml` and `Cargo.toml` (an email or the git identity there is a public contact; any other personal data in those files still blocks); a public contact goes in `CONCLAVE_PII_ALLOW`. The main session gets a permission prompt naming the kind and location (never the value), so you confirm the change is intended; a subagent is denied, as it cannot carry the prompt; if the same call also breaks a deny rule, the deny wins |
+
+Each rule serves an article of the [constitution](constitution.md), and the
+[register](constitution.md#register) lists what it does not see.
+
+## Overrides
+
+| Value | Lifts |
+|---|---|
+| `CONCLAVE_ALLOW=<rule>,...` | the named rules, with a notice on stderr when one would have denied. `no-secret-in-output` is not lifted by its own name |
+| `CONCLAVE_ALLOW=all` or `no-guard` | every check of the hooks, the final-message refusal and the redaction of tool results included, with no notice |
+| `CONCLAVE_ALLOWED_HOSTS=<host>,...` | adds hosts, with their subdomains, that `send-data-out` allows; a literal credential is still denied |
+| `CONCLAVE_PII_ALLOW=<value>,...` | email addresses, phone numbers, home directories and the local git name or email that `pii` accepts; card, bank account and national id numbers are still reported. A home directory is listed in its Linux form, and the session user's own in both forms when it has another |
+
+## Limits to know
+
+| What passes | Why it matters |
+|---|---|
+| A checkout or restore of named files or of a subdirectory | it discards the uncommitted changes there, which `no-destruction` forbids an agent. A deny message that suggests naming a file or a specific path is addressed to the user, not a permission |
+| `git checkout -f`, `git switch --discard-changes`, `git restore --staged --worktree .` | they discard changes across the whole tree |
+| A symbolic link with an ordinary name that leads to a credential file | a path is judged as written and the link is not followed |
+
+## What a secret is
 
 A secret is a literal value, never a key name or a code expression. Known-prefix tokens
 match anywhere; a bare value after a credential key (`password`, `token`, `api_key`,

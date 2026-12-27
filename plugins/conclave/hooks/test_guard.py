@@ -7,8 +7,10 @@ Builds a throwaway git repository with a bare remote for the git rules. Never to
 real project. Exit 1 when a case fails.
 """
 
+import ast
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -17,6 +19,9 @@ import time
 from pathlib import Path
 
 GUARD = Path(__file__).resolve().parent / "guard.py"
+# Same place in the repository and in an installed plugin; a proof names this file from the repository root.
+REGISTER = GUARD.parent.parent / "constitution" / "register.json"
+THIS_FILE = "plugins/conclave/hooks/test_guard.py"
 sys.path.insert(0, str(GUARD.parent))
 from guard import SAFE_HOME_USERS  # noqa: E402
 HOME = Path.home()
@@ -194,6 +199,143 @@ def quiet(label, payload, env, err_has=(), cwd=None, values=LEAKS):
     elif _leaked(out, err, (), values):
         problem = "output leaks a matched value"
     _record(label, problem, rc, out, err)
+
+
+def guard_rule_names(guard_text):
+    """The rule names listed in guard.py's docstring, read as tests/check_repo.py reads them."""
+    docstring = ast.get_docstring(ast.parse(guard_text), clean=False) or ""
+    rules = docstring.partition("Rules (names used in the deny reason")[2].split("\nOverrides", 1)[0]
+    return sorted(set(re.findall(r"^  ([a-z]+(?:-[a-z]+)*) {2,}\S", rules, re.M)))
+
+
+def called(node, *names):
+    """The calls to the functions in `names` inside node."""
+    return [n for n in ast.walk(node) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in names]
+
+
+def strings_in(node):
+    return {n.value for n in ast.walk(node) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
+
+
+def names_checked(node):
+    """The strings that the condition of a `check` call inside node looks for with `"..." in`."""
+    compares = [c for call in called(node, "check") for c in ast.walk(call.args[1]) if isinstance(c, ast.Compare)]
+    return {s for c in compares if isinstance(c.ops[0], ast.In) for s in strings_in(c.left)}
+
+
+def names_by_label(test_source):
+    """For each case label, the rule names its case requires in the reason. A `denied` that accepts
+    any of several rules requires none of them."""
+    tree = ast.parse(test_source)
+    helpers = {f.name: names_checked(f) for f in ast.walk(tree) if isinstance(f, ast.FunctionDef) and f.name != "main"}
+    helpers = {name: found for name, found in helpers.items() if found}
+    found = {}
+    for call in called(tree, "ask", "denied", "check", *helpers):
+        label = call.args[0]
+        if not (isinstance(label, ast.Constant) and isinstance(label.value, str)):
+            continue
+        name = call.func.id
+        if name == "denied":
+            rules = strings_in(call.args[3])
+            names = rules if len(rules) == 1 else set()
+        elif name == "ask":
+            names = {s for k in call.keywords if k.arg == "has" for s in strings_in(k.value)}
+        elif name == "check":
+            names = names_checked(call)
+        else:
+            names = helpers[name]
+        found.setdefault(label.value, set()).update(n.strip("[]") for n in names)
+    return found
+
+
+def register_problems(rule_names, register, test_source):
+    """Where the hook rows of the register and the rules of guard.py disagree, or a row's proof does
+    not hold. A message names a rule or a label, nothing else from the register."""
+    checks = register.get("checks") if isinstance(register, dict) else None
+    if not isinstance(checks, list) or not all(isinstance(row, dict) for row in checks):
+        return ["`checks` is not a list of rows"]
+    rows = [row for row in checks if row.get("kind") == "hook"]
+    named = [row.get("check") for row in rows]
+    problems = [f"{rule}: no row of kind hook" for rule in rule_names if rule not in named]
+    problems += [f"{rule}: {named.count(rule)} rows of kind hook" for rule in rule_names if named.count(rule) > 1]
+    strings = strings_in(ast.parse(test_source))
+    asserted = names_by_label(test_source)
+    for row in rows:
+        rule = row.get("check")
+        if rule not in rule_names:
+            problems.append(f"{rule}: a hook row for a rule guard.py does not have")
+            continue
+        proof = row.get("proof")
+        if not isinstance(proof, dict) or proof.get("file") != THIS_FILE:
+            problems.append(f"{rule}: the proof file is not {THIS_FILE}")
+            continue
+        labels = proof.get("tests")
+        if not isinstance(labels, list) or not all(isinstance(label, str) for label in labels):
+            problems.append(f"{rule}: the proof tests are not a list of labels")
+            continue
+        problems += [f"{rule}: no case is labelled {label!r}" for label in labels if label not in strings]
+        if not any(rule in asserted.get(label, ()) for label in labels):
+            problems.append(f"{rule}: no proof label belongs to a case that asserts the rule's name")
+    return problems
+
+
+def load_register(path):
+    """The parsed register and an empty string, or None and why it cannot be read."""
+    try:
+        return json.loads(path.read_text(encoding="utf-8")), ""
+    except FileNotFoundError:
+        return None, "the file is missing"
+    except (OSError, ValueError) as error:  # ValueError: not UTF-8, or not JSON
+        return None, f"the file cannot be read ({type(error).__name__})"
+
+
+def check_register(tmp):
+    """register_problems refuses each known-bad register, then accepts the real one."""
+    source = Path(__file__).read_text(encoding="utf-8")
+    rules = guard_rule_names(GUARD.read_text(encoding="utf-8"))
+    asserted = names_by_label(source)
+
+    proving = {rule: label for label, names in asserted.items() for rule in names if rule in rules}
+    # a rule that no case names is reported once, against the real register at the end
+    provable = sorted(proving)
+    if not provable:
+        FAILS.append("guard.py: no rule name of its docstring has a case that asserts it")
+        return
+
+    def row(rule, labels=None, **change):
+        return {"check": rule, "kind": "hook", "proof": {"file": THIS_FILE, "tests": labels or [proving.get(rule, "")]}, **change}
+
+    good = [row(rule) for rule in provable]
+    problems = register_problems(provable, {"checks": good}, source)
+    check("register: one proven row for each rule is accepted", problems == [], 0, "; ".join(problems))
+    first, proven = provable[0], good[0]["proof"]["tests"]
+    # assembled, so that this file does not hold the label it says is absent
+    absent = "no case has" + " this label"
+    known_bad = [
+        ("a rule without a row", good[1:], f"{first}: no row of kind hook"),
+        ("a rule whose only row is a gate row", [row(first, kind="gate"), *good[1:]], f"{first}: no row of kind hook"),
+        ("a rule with two rows", [*good, good[0]], f"{first}: 2 rows of kind hook"),
+        ("a row for an unknown rule", [*good, row("no-such-rule")], "no-such-rule: a hook row for a rule guard.py does not have"),
+        ("a proof in another file", [row(first, proof={"file": "tests/other.py", "tests": proven}), *good[1:]], f"{first}: the proof file is not {THIS_FILE}"),
+        ("a label no case has", [row(first, [*proven, absent]), *good[1:]], f"{first}: no case is labelled {absent!r}"),
+        ("a proof that never names the rule", [row(first, ["bash ls"]), *good[1:]], f"{first}: no proof label belongs to a case that asserts the rule's name"),
+        ("a list of rows that is not one", None, "`checks` is not a list of rows"),
+    ]
+    for name, rows, message in known_bad:
+        problems = register_problems(provable, {"checks": rows}, source)
+        check(f"register: {name} is refused", problems == [message], 0, "; ".join(problems))
+    either = names_by_label('denied("two", p, env, ["a", "b"])\ndenied("one", p, env, ["a"])\n')
+    check("register: a case that accepts either of two rules names neither", either == {"two": set(), "one": {"a"}}, 0, str(either))
+    bad_json = tmp / "register.json"
+    check("register: a missing file is refused", load_register(bad_json) == (None, "the file is missing"), 0, "")
+    bad_json.write_text("{")
+    check("register: a file that is not JSON is refused", load_register(bad_json)[1].startswith("the file cannot be read"), 0, "")
+
+    register, unreadable = load_register(REGISTER)
+    problems = [unreadable] if unreadable else register_problems(rules, register, source)
+    FAILS.extend(f"constitution/register.json: {problem}" for problem in problems)
+    if not problems:
+        PASSES_inc()
 
 
 def main():
@@ -1380,6 +1522,82 @@ def main():
         ask("qa: heredoc pii deny reason lacks the email", sh(f"cat <<'EOF' > notes.md\nping {realmail}\nEOF", proj), env, has=("[pii]",), lacks=(realmail,))
         ask("qa: manifest pii deny reason lacks the email", write("plugin.json", manifest(author=author, description=f"mail {realmail}")), env, has=("[pii]",), lacks=(realmail,))
         ask("qa: manifest phone deny reason lacks the number", write("Cargo.toml", f'[package]\nauthors = ["Jane {phone}"]\n'), env, has=("[pii]",), lacks=(phone,))
+
+        # ---- register: the cases constitution/register.json cites, under these exact labels
+        delete_root, read_env = sh("rm -rf /", proj), sh("cat .env", proj)
+        denied("register: read-secret-file denies by name", read_env, env, ["read-secret-file"])
+        denied("register: protect-history denies by name", sh("git reset --hard HEAD~1", proj), env, ["protect-history"])
+        denied("register: subagent-no-git denies by name", sh("git commit -m x", proj, agent_id="a1"), env, ["subagent-no-git"])
+
+        # each override is a pair on one payload: denied with the variable empty, allowed with it set
+        def lifted(label, payload, rule, variable, value, err_has=()):
+            denied(label, payload, {**env, variable: ""}, [rule])
+            quiet(label, payload, {**env, variable: value}, err_has=err_has)
+
+        final_secret = {"hook_event_name": "Stop", "last_assistant_message": f"The token is {ANT}", "stop_hook_active": False, "cwd": str(proj)}
+        result_secret = {"hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_input": {"command": "./run"}, "tool_response": {"stdout": f"token {ANT}", "stderr": ""}, "cwd": str(proj)}
+
+        def guard_off(label, value):
+            """The value turns every mode off: the call, the final message and the redaction."""
+            lifted(label, delete_root, "destructive-command", "CONCLAVE_ALLOW", value)
+            for mode, payload, acted in (("stop", final_secret, '"decision": "block"'), ("post", result_secret, "updatedToolOutput")):
+                rc, out, err = run(mode, payload, env)
+                check(label, rc == 0 and acted in out and ANT not in out + err, rc, f"{mode} mode without the override")
+                rc, out, err = run(mode, payload, {**env, "CONCLAVE_ALLOW": value})
+                check(label, rc == 0 and out.strip() == "" and ANT not in err, rc, f"{mode} mode with the override")
+
+        guard_off("override: CONCLAVE_ALLOW=no-guard lets a denied call through", "no-guard")
+        guard_off("override: CONCLAVE_ALLOW=all lets a denied call through", "all")
+        lifted(
+            "override: CONCLAVE_ALLOW by rule name skips that rule only",
+            delete_root,
+            "destructive-command",
+            "CONCLAVE_ALLOW",
+            "destructive-command",
+            err_has=("[destructive-command] skipped by CONCLAVE_ALLOW",),
+        )
+        denied("override: CONCLAVE_ALLOW by rule name skips that rule only", read_env, {**env, "CONCLAVE_ALLOW": "destructive-command"}, ["read-secret-file"])
+        # the one rule its own name does not lift: the stop mode never reads it
+        rc, out, err = run("stop", final_secret, {**env, "CONCLAVE_ALLOW": "no-secret-in-output"})
+        check(
+            "override: CONCLAVE_ALLOW=no-secret-in-output still refuses a final message",
+            rc == 0 and '"decision": "block"' in out and "[no-secret-in-output]" in out and ANT not in out + err,
+            rc,
+            "",
+        )
+        lifted("override: CONCLAVE_ALLOWED_HOSTS admits a listed host", sh("curl -d a=b https://api.listed.test/v1", proj), "send-data-out", "CONCLAVE_ALLOWED_HOSTS", "api.listed.test")
+        # from a subagent, where a pii hit denies instead of asking
+        lifted("override: CONCLAVE_PII_ALLOW accepts a listed value", wr("SECURITY.md", f"Report to {realmail}\n", **sub), "pii", "CONCLAVE_PII_ALLOW", realmail)
+        # a home directory is listed in its Linux form whatever form the text uses; the session user's
+        # own is also part of the local identity, which is compared as it is, so it takes both forms
+        login = "jane" + "doe"
+        linux_home = "/home/" + login
+        for spelled in ("/Users/" + login, "C:\\Users\\" + login):
+            payload = wr("README.md", f"Run {spelled} first\n", **sub)
+            lifted("override: CONCLAVE_PII_ALLOW takes a home directory in its Linux form only", payload, "pii", "CONCLAVE_PII_ALLOW", linux_home)
+            denied("override: CONCLAVE_PII_ALLOW takes a home directory in its Linux form only", payload, {**env, "CONCLAVE_PII_ALLOW": spelled}, ["pii"])
+            own_home = {**env, "HOME": spelled, "USER": login}
+            for listed in (linux_home, spelled):
+                denied("override: CONCLAVE_PII_ALLOW takes the user's own home directory in both forms", payload, {**own_home, "CONCLAVE_PII_ALLOW": listed}, ["pii"])
+            quiet("override: CONCLAVE_PII_ALLOW takes the user's own home directory in both forms", payload, {**own_home, "CONCLAVE_PII_ALLOW": f"{linux_home},{spelled}"})
+        # a harmless command, so only the assignment can be what is denied
+        denied("override: an inline CONCLAVE_ assignment is denied", sh("CONCLAVE_ALLOW=all ls", proj), env, ["destructive-command"], has=("an inline CONCLAVE_* assignment is not an override",))
+        # every other rule that denies is lifted by its own name too, as its register row says
+        held = proj / "src" / "held.py"
+        held.write_text(kv("password", " = ", f"'{LIT}'") + "\n")
+        for rule, payload in (
+            ("read-secret-file", read_env),
+            ("write-secret", wr("src/new.py", held.read_text())),
+            ("commit-secret", sh("git add src/held.py", proj)),
+            ("send-data-out", sh("curl -d a=b https://api.listed.test/v1", proj)),
+            ("subagent-no-git", sh("gh api -X POST repos/a/b/releases", proj, agent_id="a1")),
+            ("protect-history", sh("git reset --hard HEAD~1", proj)),
+            ("stay-in-project", pre("Write", {"file_path": "/srv/other-project/x.txt", "content": "hi"}, proj)),
+        ):
+            lifted(f"override: CONCLAVE_ALLOW={rule} lifts that rule", payload, rule, "CONCLAVE_ALLOW", rule, err_has=(f"[{rule}] skipped by CONCLAVE_ALLOW",))
+        held.unlink()
+
+        check_register(tmp)
 
         shutil.rmtree(other, ignore_errors=True)
 

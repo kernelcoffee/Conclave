@@ -8,5 +8,6 @@ Facts to look up while working: tiers, settings, shapes, commands and rules.
 - [Roles and file ownership](roles.md)
 - [Commands](commands.md)
 - [Guardrail rules](guardrails.md)
+- [Constitution and register](constitution.md)
 - [Mechanical gates (`bin/`) and web links](gates.md)
 - [Stack packs](stack-packs.md)

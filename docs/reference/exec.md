@@ -23,7 +23,8 @@
   stage: "all",                  // "analysis" | "plan" | "build" | "review" | "finish" | "all"; one stage per launch
   state: null,                   // the state object the previous stage returned, passed back verbatim
   mode: "",                      // "design": a design study runs, after the analysis, before the pm in the plan stage
-  lead_files: [],                // optional: paths or globs the lead changed itself; every scope check allows them
+  lead_files: [],                // optional: paths or globs the lead changed itself, or files of the project's
+                                 // constitution the user changed; every scope check allows them
   // pace ("step" | "plan" | "auto") is the lead's own setting; the script never reads it
 }
 ```
@@ -33,7 +34,8 @@ on every launch and not saved in `state`, so the lead passes it again on each st
 scope check (build, review, finish) and QA's scope gate allow these paths, so a file the
 lead edited itself is never sent to a dev as an edit outside the allowed paths. Any value
 that is not a string or a list of strings stops the launch with an error before an agent
-runs. Without it, behaviour is unchanged.
+runs. Without it, behaviour is unchanged. The checks also allow a changed file of the
+project's constitution once the user has answered a stop about that change.
 
 Workflow args: `{ profile, exec }`, or a plain string, which the script treats as
 `exec.task` with every other field at its default. When `profile` is missing the script
@@ -59,6 +61,25 @@ Every workflow returns a `status`:
   separate commits: frozen contract tests first, each dev's slices, test additions, docs.
 - `not-ready`: finished but a gate is red; `qa` says which.
 
+### Stops about the project's constitution
+
+No agent is told to fix a file `profile.constitution` names. What the review, a scope check,
+the test engineer or QA finds on one stops the run, with one `needs_decision` item per finding
+(change or restore the file yourself, or leave it). The relaunch with `exec.proceed` closes
+those findings for every later launch. With `stage: "all"`, when they were the only open
+findings, the run goes on from the end of the review or from `finish`; nothing is built or
+reviewed again. A correction from the docs audit on such a file goes to `docs.gaps` instead.
+
+### Carried state
+
+`state` is passed back verbatim, with three things the lead may touch or should know:
+
+| Entry | Rule |
+|---|---|
+| `state.contract.checksums` | the lead replaces them only after the user's own correction of a frozen test, with the complete output of `freeze.sh freeze` on `state.contract.files`. The script itself takes new sums, over every frozen file and the repaired ones, after the test repair that follows the mutation probes. A file without a line is not checked, and an empty value turns the frozen checks off. An agent's edit to a frozen test is taken back, never frozen |
+| `state.history`, `review rN` entries (`refuted`) | the refuted findings, their texts and reasons cut to 400 characters. When the state is too large for a launch, the lead may hold back the oldest entries already written to the plan's Log; `summary` totals then read low |
+| `state.history`, `amendments-answered` entries | the user's answers about constitution files; never held back |
+
 Return contract of every `dev-team` launch: `status` (`stage-done`, `needs-human`, `accepted`,
 `not-ready`), `stage`, `next_stage` (`plan`, `build`, `review`, `finish` or `null`), `state`
 (opaque to the lead except `state.briefs` and `state.analysis`, which it refreshes from the plan document; passed back verbatim otherwise), `summary` (components,
@@ -68,13 +89,18 @@ for `needs-human` the `decision_request`.
 
 ## What every subagent prompt contains
 
-The script builds a context block and prepends it to each role's task:
+The script builds a context block and prepends it to each role's task. The profile loader and
+the verifier's command runs (scope check and freeze) get a bare command prompt instead.
 
 ```
 Project: <name>. <summary>
 Base ref: <base>
 Stakes (severity high means): <stakes>
 Threat model: <security.threat_model>
+
+Project constitution (...):
+- "<file>": absolutes ...; engineering ...; set aside ...
+(only when profile.constitution names sources)
 
 Task:
 <task>
@@ -90,6 +116,15 @@ Contract(s):
 Expected failures:
 - behaviour | input or state | expected outcome
 ```
+
+The project constitution paragraph tells the agent to check each file before opening it
+(git lists it and `realpath` puts it inside the project, on a file that is not secret), to
+skip and name one that fails, and never to edit it. Every other call is a registered role,
+whose file preloads `conclave:constitution`, or the fallback that reads that file. The
+profile loader and ad-hoc specialists have no role file: their prompt starts with the
+[constitution rule](constitution.md#delivery), then `Conclave plugin directory: <plugin_root>`
+when `exec.plugin_root` is set, then `---`, the specialist's brief for a specialist, and the
+task.
 
 Agents may also read `.claude/conclave.json` themselves. CLAUDE.md is injected by Claude
 Code; prompts never paste it.

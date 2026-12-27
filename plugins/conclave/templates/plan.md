@@ -89,7 +89,7 @@ Edit these before the build stage to steer: the devs build from exactly what is 
 
 <A sequence diagram when two components talk; then the shapes.>
 
-<Per pair of components that change together: paths or signatures, shapes, status codes or error types, messages; "(none)" for a single component.>
+<Per pair of components that change together: paths or signatures, shapes, status codes or error types, messages; "(none)" when nothing crosses a boundary.>
 
 ### Expected failures
 

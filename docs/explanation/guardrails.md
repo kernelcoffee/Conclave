@@ -32,7 +32,7 @@ fences labelled with a config or shell format take that kind (`hcl`, `nginx`, `x
 `patch` and unknown labels are free, as is a fence left open to the end. Secrets always
 deny, redact or refuse; they are never asked about.
 
-Two rules ask instead of denying. `commit-approval` returns `permissionDecision: ask` for
+Three rules can ask instead of denying. `commit-approval` returns `permissionDecision: ask` for
 commit, push, tag and publishing `gh` commands from the main session, collected during
 the checks and emitted only when no other rule denied the same call; in a headless run
 the ask resolves to not approved. `pii` guards personal or identifiable values in what
@@ -40,6 +40,31 @@ is written, staged, committed, published or sent, never in what is read or shown
 user in the session: from the main session a hit asks, naming the kind and location but
 not the value, so the developer confirms the change is intended; from a subagent
 (`agent_id` set, which cannot carry the prompt) it denies, as `subagent-no-git` does.
+
+`destructive-command` denies what it can judge and asks about what it cannot read. A target
+of a removal, or of a recursive `chmod`, `chown` or `chgrp`, may hold a variable or a
+substitution whose value only the shell that runs the command will have. The hook replaces
+only the names it already trusts for written paths (`$HOME`, `$PWD`, the temp variables),
+with its own values. For anything else only the person who knows the value can say whether
+the call is safe, so the main session asks them. A subagent cannot carry the prompt: it is
+denied, and either writes the path out or hands the command back to the main session. In a
+headless run the ask resolves to not approved.
+
+```mermaid
+flowchart TD
+    word["target word"] --> written{"violation as written?"}
+    written -->|yes| deny["deny"]
+    written -->|no| replace["replace $HOME, $PWD, temp variables"]
+    replace --> judged{"violation once replaced?"}
+    judged -->|yes| deny
+    judged -->|no| readable{"can be read?"}
+    readable -->|yes| pass["pass"]
+    readable -->|no| sub{"subagent?"}
+    sub -->|yes| deny
+    sub -->|no| ask["ask"]
+```
+
+Both tests for a violation come before the one that can end in a prompt.
 
 Rules and overrides are listed in the [guardrail reference](../reference/guardrails.md); the rule names are stable because
 `CONCLAVE_ALLOW` refers to them. Adding a rule: a `check_*` function in `guard.py`, a

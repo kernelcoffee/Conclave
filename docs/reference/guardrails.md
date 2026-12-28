@@ -1,8 +1,9 @@
 # Guardrails
 
 The plugin ships hooks the harness runs on every tool call, in the main session and in
-every subagent. They block outright (or, for `commit-approval` and, from the main session, `pii`, ask first), with the rule name and the reason, and never
-echo a matched value. Overrides come only from the environment Claude Code was started
+every subagent. They block outright, with the rule name and the reason, and never echo a
+matched value; `commit-approval` asks first instead, and so do `pii` and, for a target it
+cannot read, `destructive-command` when the call comes from the main session. Overrides come only from the environment Claude Code was started
 with (`CONCLAVE_ALLOW=rule,rule`, `CONCLAVE_ALLOWED_HOSTS=host,host`,
 `CONCLAVE_PII_ALLOW=value,value`); an inline
 `CONCLAVE_*=` assignment on a command is itself denied.
@@ -15,7 +16,7 @@ with (`CONCLAVE_ALLOW=rule,rule`, `CONCLAVE_ALLOWED_HOSTS=host,host`,
 | `send-data-out` | request bodies, uploads, pipes into `curl`/`wget`, `scp`/`rsync`/`nc` to hosts outside localhost, private ranges and `CONCLAVE_ALLOWED_HOSTS`; any request carrying a literal credential (curl arguments and WebFetch URLs are read as outbound text: only a call, member path, index, environment lookup or placeholder passes) |
 | `subagent-no-git` | `git commit`, `push` or `tag` from a subagent |
 | `protect-history` | push to the default branch, force or delete pushes, `reset --hard`, amend or rebase of pushed commits, `branch -D`, reflog or gc pruning |
-| `destructive-command` | `rm -r` outside the project or on its root, `su`, `git clean -f`, wholesale `checkout --`/`restore .` (the command behind `sudo` or `doas` is judged, and `sudo` itself is not denied), `stash drop`, `git config --global`, global package installs, writes to home config or system directories, piping downloads into a shell |
+| `destructive-command` | denied: a removal (`rm`, `rmdir`, `shred`, `unlink`) of the project root, its git directory or a path outside the project (temp dirs and `~/.claude` are allowed), a recursive `chmod`, `chown` or `chgrp` on the project root, the home directory or outside the project, mode `777`, `su`, `git clean -f`, wholesale `checkout --`/`restore .` (the command behind `sudo` or `doas` is judged, and `sudo` itself is not denied), `stash drop`, `git config --global`, global package installs, writes to home config or system directories, piping downloads into a shell. A target of those removals and recursive changes is judged as written, then with `$HOME`, `$PWD`, `$TMPDIR`, `$TMP` and `$TEMP` (bare or braced) replaced by the values the hook trusts. Prompts in the main session, denied from a subagent: a target that still cannot be read, because it holds another expansion (`$X`, `${HOME:?}`, `$( )`, backticks, `<( )`), because it holds one of the five names and the same text assigns that name or refers to it with a quote or backslash inside (as in `TMPDIR=/tmp/a; rm -rf $TMPDIR/x`), because it holds a temp variable the hook does not hold as an absolute path, or because a replaced value holds a space or a glob character, stands in a brace expansion or between unpaired quotes, or makes a path over 4096 characters. A violation in the written text, as in `rm -rf /srv/$X`, stays a denial, and any denial in the same call wins over the prompt |
 | `stay-in-project` | Write/Edit or a writing shell command outside the project directory (temp dirs, the scratchpad and `~/.claude` are allowed) |
 | `no-secret-in-output` | a subagent hand-back or a final message that contains a secret-looking value; the author is sent back to rewrite it (inline code spans and unlabelled or language-labelled fences count as source, so illustrative code passes; see below) |
 | `commit-approval` | nothing is blocked: `git commit`, `push`, `tag` and publishing `gh` commands (pr, issue, release, gist) from the main session always raise a permission prompt, even in auto mode; set `CONCLAVE_ALLOW=commit-approval` when you want the session to commit on its own |
@@ -35,12 +36,20 @@ Each rule serves an article of the [constitution](constitution.md), and the
 
 ## Limits to know
 
-| What passes | Why it matters |
+| Limit | Why it matters |
 |---|---|
 | A checkout or restore of named files or of a subdirectory | it discards the uncommitted changes there, which `no-destruction` forbids an agent. A deny message that suggests naming a file or a specific path is addressed to the user, not a permission |
 | `git checkout -f`, `git switch --discard-changes`, `git restore --staged --worktree .` | they discard changes across the whole tree |
 | A symbolic link with an ordinary name that leads to a credential file | a path is judged as written and the link is not followed |
-| A removal whose target starts with a shell variable, such as `rm -rf $HOME/Documents` | the variable is not expanded, so the target is read as a path relative to the current directory and passes from inside the project |
+| `$HOME`, `$PWD` and the temp variables are replaced with the hook's values, not those of the shell that runs the command | the home directory and the temp variables come from the hook's own environment, and `$PWD` is the directory of the call. Where the shell holds another value, the path judged is not the one removed. A temp variable the hook does not hold as an absolute path cannot be read |
+| A `cd` in the same text is not followed | `cd /opt && rm -rf $PWD/x` passes, and `cd build && rm -rf $PWD` is denied as the project root |
+| `export NAME` without a value, `read`, `unset`, `printf -v`, `for NAME in` and a quoted assignment such as `export TMP'DIR'=/x` do not withdraw the trust in a name | the target is still judged by the hook's value. `NAME=`, `NAME+=`, `${NAME:=value}` and a reference with a quote or a backslash inside the name do withdraw it |
+| A removal or a recursive permission change written after a shell keyword such as `do`, `then`, `{` or `!`, on a line after a command such as `ls`, or after a `)` glued to `;` or `&&` when the command before it is not itself a removal | the check does not reach it, so it passes whatever its target, without a prompt, as in `for f in a b; do rm -rf $f; done` |
+| The words after an unquoted `$( )` are not judged | `rm -rf $(echo a) .git` prompts for the substitution and does not name `.git`. When the substitution is the mode or owner of a recursive change, nothing prompts |
+| The words on the lines after a removal or a recursive permission change, and after a `)` glued to the operator that follows it, are judged as its targets | `(cd sub && rm -rf build); echo $STATUS` prompts for `$STATUS`, and `(rm -rf build); ls /etc` is denied |
+| Globs, brace expansions, `~-` and `~+` are read as written | `rm -rf .*`, which the shell matches against `.git`, passes, and so does `rm -rf ./{a,.git}`. A word with a trusted variable inside or after `{` cannot be read and prompts |
+| A removal run by a script or another program, or through `find -exec` or `xargs`, is not seen | `find . -exec rm -rf /opt/x {} +` and `xargs rm -rf /opt/x` pass |
+| A recursive permission or owner change does not judge a path that starts with `/`, `.` or a digit, directly or after only the letters `u`, `g`, `o`, `a` | the word is read as a mode: `.`, `a/..` and an absolute path outside the project pass, and `./$X` raises no prompt |
 
 ## What a secret is
 

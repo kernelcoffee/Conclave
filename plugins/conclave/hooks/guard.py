@@ -26,7 +26,13 @@ Rules (names used in the deny reason and in CONCLAVE_ALLOW):
   protect-history      push to the default branch, force push, branch deletion,
                        reset --hard, rewriting pushed history, clean -f, stash drop
   destructive-command  rm -r outside the project or on the project root, sudo,
-                       global installs, global git config, home config edits, pipe to shell
+                       global installs, global git config, home config edits, pipe to shell.
+                       A removal and a recursive chmod, chown or chgrp read `$HOME`, `$PWD` and
+                       the temp-dir variables as the paths the hook trusts. A target that still
+                       holds a `$`, a backtick or a process substitution, or whose variable may
+                       give the shell another path, cannot be read: it asks the user from the main
+                       session and is denied from a subagent.
+                       CONCLAVE_ALLOW=destructive-command skips both
   stay-in-project      Write/Edit or a writing Bash command outside the project directory
                        (temp dirs, the scratchpad and ~/.claude are allowed)
   no-secret-in-output  a final message that contains a secret literal or known-prefix token
@@ -65,7 +71,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from enum import StrEnum
-from functools import cached_property
+from functools import cached_property, partial
 from pathlib import Path
 
 # ---- configuration -----------------------------------------------------------
@@ -484,9 +490,11 @@ def report_pii(data: dict, finding: str) -> None:
 
 
 # Asks, collected during the checks and emitted as one "ask" only if no rule denied:
-# commit-approval actions and pii findings from the main session.
+# commit-approval actions, pii findings and unreadable targets (destructive-command) from the
+# main session.
 PENDING_ASK: list[str] = []
 PENDING_PII: list[str] = []
+PENDING_UNREADABLE: list[str] = []
 TEMP_PREFIXES = ["/tmp", "/var/tmp", "/dev/shm"]
 
 
@@ -2217,6 +2225,256 @@ def removal_words(toks: list[str]) -> list[str]:
     return out
 
 
+TRUSTED_NAMES = ("HOME", "PWD", "TMPDIR", "TMP", "TEMP")
+ANY_TRUSTED_NAME = "|".join(TRUSTED_NAMES)
+# The variables the check reads, written `$NAME` or `${NAME}` and nothing else: `${HOME:?}` or
+# `$HOMEDIR` is another expansion. After a backslash the `$` is no reference: the word `\$HOME/x`,
+# which a script in double quotes leaves, would read as a relative path once replaced.
+TRUSTED_REFERENCE = re.compile(rf"(?<!\\)\$(?:({ANY_TRUSTED_NAME})(?![A-Za-z0-9_])|\{{({ANY_TRUSTED_NAME})\}})")
+# The same names with quotes or backslashes anywhere before their last letter. `"$P"WD` is another
+# variable followed by letters, and shlex drops the quotes that tell it from `$PWD`.
+QUOTING = r"""["'\\]*"""
+QUOTED_REFERENCE = re.compile(rf"\${QUOTING}(?:\{{{QUOTING})?({'|'.join(QUOTING.join(n) for n in TRUSTED_NAMES)})")
+# `NAME=`, `NAME+=` and `NAME:=` (as in `${NAME:=x}`), wherever they stand in the text.
+REASSIGNED = re.compile(rf"(?<![A-Za-z0-9_])({ANY_TRUSTED_NAME})(?:\+|:)?=")
+# A value that the shell splits into several words, or matches against files, outside quotes.
+SPLIT_VALUE = re.compile(r"[\s*?\[]")
+# The kernel takes no longer path (PATH_MAX on Linux), and resolving one built from thousands of
+# references would run past the hook's timeout.
+LONGEST_PATH = 4096
+PROCESS_SUBSTITUTIONS = ("<(", ">(")
+UNREADABLE_MARKS = ("$", "`", *PROCESS_SUBSTITUTIONS)
+SHOWN_WORD_LENGTH = 120
+# The options of shred that take a value, alone or at the end of a cluster such as `-un`.
+SHRED_VALUE_OPTION = re.compile(r"-[fuvxz]*[ns]|--iterations|--size|--random-source")
+PERMISSION_COMMANDS = {"chmod", "chown", "chgrp"}
+# Meant for a mode. `+-=` is a range that holds `/`, `.`, the digits and `<` too, so a path that
+# starts with one is taken for a mode.
+MODE_WORD = re.compile(r"^[0-7]{3,4}$|^[ugoa]*[+-=]")
+# A mode written like an option (`-w`, `-x,g+r`, `-644`).
+DASH_MODE = re.compile(r"-[rwxXstugoa0-7,+=][rwxXstugoa0-7,+=-]*")
+
+
+def uncommented(text: str) -> str | None:
+    """The text without its comments, or None when the scan cannot follow it: a `#` that is wrongly
+    taken for a comment would hide the targets after it. A heredoc, `(( ))` and whatever RAW_WORD
+    has no match for are not followed, nor is a `#` glued to a `)`: it starts a comment after a
+    subshell, and goes on with the word after `$( )` or `<( )`."""
+    kept, start, at = [], 0, 0
+    while at < len(text):
+        if text[at] in " \t\n":
+            at += 1
+        elif text[at] == "#":
+            kept.append(text[start:at])
+            end = text.find("\n", at)
+            start = at = len(text) if end < 0 else end
+        else:
+            word = RAW_WORD.match(text, at)
+            if not word:
+                return None
+            at = word.end()
+            if word[0][0] in ";&|()<>" and (
+                "<<" in word[0] or "((" in word[0] or (word[0][-1] in "<>)" and text[at : at + 1] == "#")
+            ):
+                return None
+    return "".join(kept) + text[start:]
+
+
+def quotes_paired(text: str, segs: list[tuple[str, list[str]]]) -> bool:
+    """True when the quotes of the text, and of each script that segments read inside it, are surely
+    paired as the shell pairs them. Otherwise a word may have kept the quotes around its path."""
+    scripts = [w for _, toks in segs if toks and Path(toks[0]).name in SHELLS | {"eval"} for w in toks[1:]]
+    return all(uncommented(part) == part and strict_tokens(part) is not None for part in (text, *scripts))
+
+
+def trusted_values(data: dict, raw: str) -> dict[str, str]:
+    """The value of each variable the check replaces in a target: what the hook itself knows, never
+    what the shell will hold. A name that the command text assigns, or writes with quotes inside it,
+    is left out, and its value is not followed. A temp variable counts only as an absolute path: the
+    shell would not expand a `~` in it, and resolve would."""
+    values = {"HOME": str(HOME), "PWD": str(data.get("cwd") or os.getcwd())}
+    for name in ("TMPDIR", "TMP", "TEMP"):
+        value = os.environ.get(name) or ""
+        if value.startswith("/"):
+            values[name] = value
+    left_out = set(REASSIGNED.findall(raw))
+    for reference in QUOTED_REFERENCE.finditer(raw):
+        if any(quote in reference[0] for quote in "\"'\\"):
+            left_out.add(re.sub(QUOTING, "", reference[1]))
+    return {name: value for name, value in values.items() if name not in left_out}
+
+
+def read_target(word: str, trusted: dict[str, str], paired: bool) -> tuple[str, bool]:
+    """The word with its references to trusted variables replaced, and whether it still cannot be
+    read. The text is for judging only: a reason names the word as it is written. paired is
+    quotes_paired for the text the word comes from."""
+    if not any(mark in word for mark in UNREADABLE_MARKS):
+        return word, False
+
+    def value(reference: re.Match[str]) -> str:
+        name = reference[1] or reference[2]
+        if name not in trusted:
+            return reference[0]
+        # `$PWD$X`: the unknown part may start with a slash, so it is not read as the end of the name
+        known = TRUSTED_REFERENCE.match(word, reference.end())
+        if word[reference.end() : reference.end() + 1] in ("$", "`") and not (known and (known[1] or known[2]) in trusted):
+            return trusted[name] + "/"
+        return trusted[name]
+
+    def unreplaced(reference: re.Match[str]) -> str:
+        return "" if (reference[1] or reference[2]) in trusted else reference[0]
+
+    text = TRUSTED_REFERENCE.sub(value, word)
+    if len(text) > LONGEST_PATH:
+        return word, True
+    # looked for in the written word: the name of a trusted directory may hold a `$` itself
+    left = TRUSTED_REFERENCE.sub(unreplaced, word)
+    opaque = "$" in left or "`" in left or any(mark in word for mark in PROCESS_SUBSTITUTIONS)
+    replaced = [m for m in TRUSTED_REFERENCE.finditer(word) if (m[1] or m[2]) in trusted]
+    if replaced and not opaque:
+        # A trusted path that does not start the word the shell makes would read as a relative one:
+        # `"/x` on unbalanced quotes, where the words keep theirs, and `{/x,build}` in a brace
+        # expansion. The brace of `${NAME}` itself is no expansion.
+        before = TRUSTED_REFERENCE.sub(unreplaced, word[: replaced[-1].start()])
+        kept_quotes = not paired and ('"' in word or "'" in word)
+        # the word no longer tells whether quotes keep the value whole
+        split = any(SPLIT_VALUE.search(trusted[m[1] or m[2]]) for m in replaced)
+        opaque = kept_quotes or "{" in before or split
+    return text, opaque
+
+
+def removal_reasons(head: str, word: str, path: Path, recursive: bool, project: Path, data: dict) -> list[str]:
+    """Why a removal of path is denied, naming the word as it is written; empty when it is not."""
+    reasons = []
+    if str(path) in ("/", str(HOME)) or path == project or under(path, project / ".git"):
+        reasons.append(f"`{head}` on `{word}` would remove the project, its history or the home directory.")
+    if not (under(path, project) or is_temp(path, data)):
+        reasons.append(f"`{head}` on `{word}` is outside the project directory.")
+    if recursive and under_protected_home(path):
+        reasons.append(f"`{head} -r` on a protected home path.")
+    return reasons
+
+
+def permission_off_limits(path: Path, project: Path, data: dict) -> bool:
+    """True for a path whose permissions or owner are never changed recursively."""
+    return path in (Path("/"), HOME, project) or not (under(path, project) or is_temp(path, data))
+
+
+def recursive_removal(head: str, toks: list[str]) -> bool:
+    return head == "shred" or any(t == "--recursive" or re.match(r"^-[a-zA-Z]*[rR]", t) for t in toks[1:])
+
+
+def recursive_permissions(toks: list[str]) -> bool:
+    return any(t == "--recursive" or re.match(r"^-[a-zA-Z]*R", t) for t in toks[1:])
+
+
+def without_shred_values(words: list[str]) -> list[str]:
+    """The arguments of shred without the count, size or file that an option takes as its next word.
+    What an unquoted substitution leaves there is kept: the words after it are lost, so it is the
+    only one that can be reported."""
+    out = []
+    rest = iter(words)
+    for word in rest:
+        out.append(word)
+        if word == "--":
+            break
+        if SHRED_VALUE_OPTION.fullmatch(word):
+            value = next(rest, "")
+            if value.endswith("$") or any(mark in value for mark in PROCESS_SUBSTITUTIONS):
+                out.append(value)
+    return out + list(rest)
+
+
+def unread_removals(data: dict, head: str, toks: list[str], read: Callable[[str], tuple[str, bool]]) -> list[str]:
+    """Judge the targets of a removal again with the trusted variables replaced, and return those
+    that still cannot be read."""
+    cwd = data.get("cwd") or os.getcwd()
+    project = project_dir(data)
+    recursive = recursive_removal(head, toks)
+    words = removal_words(toks)
+    unread = []
+    for word in without_shred_values(words) if head == "shred" else words:
+        if word.startswith("-"):
+            continue
+        text, opaque = read(word)
+        if text != word:
+            for reason in removal_reasons(head, word, resolve(text, cwd), recursive, project, data):
+                deny("destructive-command", reason)
+        if opaque:
+            unread.append(word)
+    return unread
+
+
+def unread_permissions(data: dict, head: str, args: list[str], read: Callable[[str], tuple[str, bool]]) -> list[str]:
+    """The same for the arguments of a recursive chmod, chown or chgrp. The first positional is the
+    mode or the owner, which may stay unread, unless an option gives it."""
+    cwd = data.get("cwd") or os.getcwd()
+    project = project_dir(data)
+    # `--ref` is the shortest form GNU takes for --reference
+    given = any(t.startswith("--ref") or (head == "chmod" and DASH_MODE.fullmatch(t)) for t in args)
+    unread = []
+    for i, word in enumerate(t for t in args if not t.startswith("-")):
+        # tested on the word as written: a replaced path starts with a slash and would match
+        if MODE_WORD.match(word) and not any(mark in word for mark in PROCESS_SUBSTITUTIONS):
+            continue
+        text, opaque = read(word)
+        if text != word and permission_off_limits(resolve(text, cwd), project, data):
+            deny("destructive-command", f"recursive `{head}` outside the project or on its root.")
+        if opaque and (i > 0 or given):
+            unread.append(word)
+    return unread
+
+
+def shown_word(word: str) -> str:
+    """The word on one line and cut, for a prompt: a substitution can hold lines of prose."""
+    shown = "".join(ch if ch.isprintable() else " " for ch in word[:SHOWN_WORD_LENGTH])
+    return shown + ("..." if len(word) > SHOWN_WORD_LENGTH else "")
+
+
+def report_unreadable(data: dict, action: str, words: list[str]) -> None:
+    """Targets the check cannot read ask the user from the main session and are denied from a
+    subagent, like a pii finding (report_pii): the ask is collected here and any denial wins."""
+    names = listing([f"`{shown_word(word)}`" for word in words])
+    finding = f"{action} on {names}: the check cannot read a target that holds a shell variable or a substitution."
+    if is_subagent(data):
+        deny(
+            "destructive-command",
+            f"{finding} A subagent cannot confirm this: write the path out in full, which is the intended remedy "
+            "and not a workaround, or stop and hand the command back so the main session runs it and the user is asked.",
+        )
+        return
+    if skipped("destructive-command", finding):
+        return
+    PENDING_UNREADABLE.append(finding)
+
+
+def check_unread_targets(data: dict, cmd: str, segs: list[tuple[str, list[str]]]) -> None:
+    """The targets of the removals and recursive permission changes of a whole call, read with the
+    trusted variables replaced. It runs once, after every other check of the call, so that a definite
+    violation anywhere in the text is the one named, from a subagent too. segs are the marked
+    segments of cmd. A word in a comment of the outer text is no target here when uncommented can
+    follow that text, though the other checks judge it; a comment inside a script given to `bash -c`
+    is kept."""
+    text = uncommented(cmd)
+    if text is None:
+        text = cmd
+    if not any(mark in text for mark in UNREADABLE_MARKS):
+        return
+    if text != cmd:
+        segs = segments(text, marked=True)
+    read = partial(read_target, trusted=trusted_values(data, text), paired=quotes_paired(text, segs))
+    for _, toks in segs:
+        head = Path(toks[0]).name if toks else ""
+        if head in RM_LIKE:
+            action, unread = f"`{head}`", unread_removals(data, head, toks, read)
+        elif head in PERMISSION_COMMANDS and recursive_permissions(toks):
+            action, unread = f"recursive `{head}`", unread_permissions(data, head, toks[1:], read)
+        else:
+            continue
+        if unread:
+            report_unreadable(data, action, unread)
+
+
 def check_destructive(data, op, toks, raw=""):
     if not toks:
         return
@@ -2227,29 +2485,17 @@ def check_destructive(data, op, toks, raw=""):
     if head in ("sudo", "doas", "su"):
         deny("destructive-command", "`sudo` is never run by the team; tell the user what needs root.")
     if head in RM_LIKE:
-        flags = [t for t in toks[1:] if t.startswith("-")]
-        recursive = (
-            any(f in ("-r", "-R", "--recursive") or re.match(r"^-[a-zA-Z]*[rR]", f) for f in flags) or head == "shred"
-        )
+        recursive = recursive_removal(head, toks)
         for t in removal_words(toks):
             if t.startswith("-"):
                 continue
-            p = resolve(t, cwd)
-            if str(p) in ("/", str(HOME)) or p == project or (project / ".git") == p or under(p, project / ".git"):
-                deny(
-                    "destructive-command",
-                    f"`{head}` on `{t}` would remove the project, its history or the home directory.",
-                )
-            if not (under(p, project) or is_temp(p, data)):
-                deny("destructive-command", f"`{head}` on `{t}` is outside the project directory.")
-            if recursive and under_protected_home(p):
-                deny("destructive-command", f"`{head} -r` on a protected home path.")
-    if head in ("chmod", "chown", "chgrp"):
-        if any(t in ("-R", "--recursive") or re.match(r"^-[a-zA-Z]*R", t) for t in toks[1:]) and any(
-            resolve(t, cwd) in (Path("/"), HOME, project)
-            or not (under(resolve(t, cwd), project) or is_temp(resolve(t, cwd), data))
+            for reason in removal_reasons(head, t, resolve(t, cwd), recursive, project, data):
+                deny("destructive-command", reason)
+    if head in PERMISSION_COMMANDS:
+        if recursive_permissions(toks) and any(
+            permission_off_limits(resolve(t, cwd), project, data)
             for t in toks[1:]
-            if not t.startswith("-") and not re.match(r"^[0-7]{3,4}$|^[ugoa]*[+-=]", t)
+            if not t.startswith("-") and not MODE_WORD.match(t)
         ):
             deny("destructive-command", f"recursive `{head}` outside the project or on its root.")
         if "777" in toks:
@@ -2453,12 +2699,14 @@ def check_bash(data):
             phits = find_file_pii(target, body, data.get("cwd"))
             if phits:
                 report_pii(data, pii_detail(f"the heredoc text for `{Path(target).name}`", phits))
-    for op, toks in segments(cmd, marked=True):
+    segs = segments(cmd, marked=True)
+    for op, toks in segs:
         check_outbound(data, op, toks)
         check_git(data, toks)
         check_gh(data, toks)
         check_destructive(data, op, toks, cmd)
         check_scope_bash(data, toks, cmd)
+    check_unread_targets(data, cmd, segs)
 
 
 # ---- rules: file tools -------------------------------------------------------------
@@ -2544,6 +2792,13 @@ def mode_pre(data):
         reasons.append(
             f"Conclave rule [pii]: {findings} Confirm only if this is intended; otherwise use "
             f"{PII_PLACEHOLDER}, or add a public contact to CONCLAVE_PII_ALLOW."
+        )
+    if PENDING_UNREADABLE:
+        distinct = list(dict.fromkeys(PENDING_UNREADABLE))
+        findings = " ".join(distinct[:5]) + (f" and {len(distinct) - 5} more commands." if len(distinct) > 5 else "")
+        reasons.append(
+            f"Conclave rule [destructive-command]: {findings} Approve only if you know what each of these "
+            "expands to; otherwise have the path written out in full."
         )
     if PENDING_ASK and "commit-approval" not in ALLOW and "all" not in ALLOW:
         actions = ", ".join(dict.fromkeys(PENDING_ASK))

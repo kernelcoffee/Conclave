@@ -1633,12 +1633,16 @@ def main():
             "bash -c 'rm -f build/out.log 2>/dev/null'",
             # quoted words beside the redirection do not lose its marks
             "rm -f 'build/a b.log' \"build/c d.log\" build/e\\ f.log 2>/dev/null",
-            # nor do plain expansions and substitutions
-            "rm -f ${D}/a \"${D:-b}/c\" \"$D\" 2>/dev/null",
-            "cd \"$(git rev-parse --show-toplevel)\" && rm -f \"$(basename 'a b')\" 2>/dev/null",
             "eval 'rm -f build/out.log 2>/dev/null' >/dev/null",
         ):
             quiet(f"rm redirect: allowed: {cmd}", sh(filled(cmd), proj), env, values=())
+        # nor do plain expansions and substitutions: a line without its marks would be denied for
+        # /dev/null, and this one asks for the targets that the check cannot read
+        for cmd, target in (
+            ("rm -f ${D}/a \"${D:-b}/c\" \"$D\" 2>/dev/null", "${D}/a"),
+            ("cd \"$(git rev-parse --show-toplevel)\" && rm -f \"$(basename 'a b')\" 2>/dev/null", "$(basename 'a b')"),
+        ):
+            ask(f"rm redirect: asks for the unreadable target only: {cmd}", sh(cmd, proj), env, has=("[destructive-command]", f"`{target}`"), lacks=("/dev/null",))
         # from a directory outside the project, an operator or a descriptor read as a file is denied
         for cmd in (
             "rm -f TMP/a 2>&1",
@@ -1896,10 +1900,438 @@ def main():
         quiet("write rule: stderr to the null device", sh("ls nothing 2>/dev/null", proj), env)
         quiet("write rule: a redirection inside the project", sh("echo x > notes.txt", proj), env)
         denied("write rule: a redirection outside the project", sh(f"echo x > {other}/x.txt", proj), env, ["stay-in-project"], values=())
-        # known gap, cited by the register: a variable is judged as it is written
-        quiet("rm variable target is not expanded", sh("rm -rf $HOME/Documents", proj), env)
-        # the same gap: denied before only because /dev/null was read as a file to remove
-        quiet("rm variable target with a redirection is not expanded", sh("rm -rf $HOME/Documents 2>/dev/null", proj), env)
+
+        # ---- destructive-command: a removal or permission target that holds a variable
+        # A reason names the word as it is written. The default values hold the home directory, and
+        # `hidden` adds the other two paths the hook puts in the place of a variable.
+        temp_space = other / "temp-space"
+        temp_space.mkdir()
+        hidden = (str(proj), str(temp_space))
+        no_temp = {**env, "TMPDIR": "", "TMP": "", "TEMP": ""}
+        own_temp = {**no_temp, "TMPDIR": str(temp_space)}
+
+        def silent(label, cmd, environ=no_temp, cwd=proj):
+            for session, extra in (("main", {}), ("subagent", sub)):
+                quiet(f"rm variable: {label}: {session}: {cmd!r}", sh(cmd, cwd, **extra), environ, values=LEAKS + hidden)
+
+        def refused(label, cmd, named, environ=no_temp, cwd=proj, lacks=hidden):
+            """Denied in both sessions for what the target is, not because it cannot be read."""
+            for session, extra in (("main", {}), ("subagent", sub)):
+                denied(f"rm variable: {label}: {session}: {cmd!r}", sh(cmd, cwd, **extra), environ, ["destructive-command"], has=named, lacks=("cannot read", *lacks))
+
+        def unreadable(label, cmd, word, environ=no_temp, cwd=proj):
+            """Asks in the main session and is denied from a subagent; both name the word."""
+            ask(f"rm variable: {label}: main: {cmd!r}", sh(cmd, cwd), environ, has=("[destructive-command]", f"`{word}`", "cannot read"), lacks=hidden)
+            denied(f"rm variable: {label}: subagent: {cmd!r}", sh(cmd, cwd, **sub), environ, ["destructive-command"], has=(f"`{word}`", "cannot read"), lacks=hidden)
+
+        # the cases constitution/register.json cites, under these exact labels
+        built = 'S=/some/dir; rm -rf "$S/build"'
+        ask("rm variable: an unreadable target asks in the main session", sh(built, proj), env, has=("[destructive-command]", "`$S/build`", "`rm`", "cannot read"))
+        denied("rm variable: an unreadable target is denied from a subagent", sh(built, proj, **sub), env, ["destructive-command"], has=("`$S/build`", "write the path out", "hand the command back"))
+        denied("rm variable: $HOME target is denied as outside the project", sh("rm -rf $HOME/Documents", proj), env, ["destructive-command"], has=("`$HOME/Documents`", "outside the project"))
+        # /dev/null is not what it is denied for
+        denied("rm variable: $HOME target with a redirection is denied as outside the project", sh("rm -rf $HOME/Documents 2>/dev/null", proj), env, ["destructive-command"], has=("`$HOME/Documents`", "outside the project"), lacks=("/dev/null",))
+        quiet("rm variable: a temp variable is read from the hook's environment", sh('rm -rf "$TMPDIR/x"', proj), own_temp, values=LEAKS + hidden)
+        # known gaps
+        quiet("rm variable: a cd before the removal is not followed", sh('cd /opt && rm -rf "$PWD/x"', proj), env)
+        quiet("rm variable: unset does not withdraw the trust", sh('unset TMPDIR; rm -rf "$TMPDIR/x"', proj), own_temp, values=LEAKS + hidden)
+        quiet("rm variable: a removal after a shell keyword is not reached", sh('for f in a b; do rm -f "$f"; done', proj), env)
+        ask("rm variable: a violation after an unquoted substitution is not named", sh("rm -rf $(echo a) .git", proj), env, has=("[destructive-command]", "`$`"), out_lacks=("`.git`",))
+        quiet("rm variable: a glob is read as written", sh("rm -rf .*", proj), env)
+        # the next slice, which ends a command at a newline, has to change this one
+        ask("rm variable: a word on the line after a removal is judged as its target", sh('rm -f out.log\necho "$RESULT"', proj), env, has=("[destructive-command]", "`$RESULT`"))
+
+        # the values the hook trusts
+        outside, root = "outside the project directory", "would remove the project, its history or the home directory"
+        for word in ("$HOME/Documents", "${HOME}/Documents", "$HOME/../x", "${HOME}DIR/x", "$HOME.bak", "$HOME/$X"):
+            refused("trusted home", f'rm -rf "{word}"', (f"`{word}`", outside))
+        for word in ("$HOME", "${HOME}"):
+            refused("trusted home", f"rm -rf {word}", (f"`{word}`", root))
+        for word in ("$PWD", "$PWD/.git", "${PWD}/.git/hooks"):
+            refused("trusted cwd", f'rm -rf "{word}"', (f"`{word}`", root))
+        refused("trusted cwd outside the project", 'rm -rf "$PWD/x"', ("`$PWD/x`", outside), cwd=other, lacks=(*hidden, str(other)))
+        for cmd in ('rm -rf "$PWD/build"', "rm -f ${PWD}/a.log", 'X=1; rm -rf "$PWD/build"'):
+            silent("trusted cwd", cmd)
+        for name in ("TMPDIR", "TMP", "TEMP"):
+            environ = {**no_temp, name: str(temp_space)}
+            for cmd in (f'rm -rf "${name}/x"', f"rm -rf ${{{name}}}/x", f'rm -f a 2>"${name}/err.log"'):
+                silent("trusted temp", cmd, environ)
+            refused("trusted temp", f'rm -rf "${name}/../../etc"', (f"`${name}/../../etc`", outside), environ)
+            unreadable("temp absent", f'rm -rf "${name}/x"', f"${name}/x")
+        # the shell does not expand a `~` that comes from a variable, and resolve would
+        for value in ("~/.claude/x", "relative/dir"):
+            unreadable(f"temp value {value} is not absolute", 'rm -rf "$TMPDIR/x"', "$TMPDIR/x", {**no_temp, "TMPDIR": value})
+        # a `$` in the trusted value itself is no variable
+        dollar = other / "a$b"
+        dollar.mkdir()
+        silent("a dollar in the trusted value", 'rm -rf "$TMPDIR/x"', {**no_temp, "TMPDIR": str(dollar)})
+
+        # these spellings only
+        for word in ("$HOMEDIR/x", "$HOME_BACKUP", "$TMPDIRX/x", "$OLDPWD/x", "${HOME:?}/x", "${TMPDIR:-/tmp}/x", "${PWD%/*}/x", "${!HOME}/x"):
+            unreadable("another expansion", f'rm -rf "{word}"', word, own_temp)
+        # quoted or escaped, the dollar is read as an expanding one
+        for cmd in ("rm -rf '$HOME/x'", "rm -rf \\$HOME/x", 'bash -c "rm -rf \\$HOME/x"'):
+            refused("literal dollar", cmd, ("`$HOME/x`", outside))
+        unreadable("literal dollar", "rm -f 'a$b'", "a$b")
+        # a backslash that stays in the word: replaced, it would read as a relative path
+        unreadable("backslash kept", 'rm -rf "\\$HOME/x"', "\\$HOME/x")
+
+        # a name the same text assigns
+        for before in (
+            "TMPDIR=/opt/cache; ", "export TMPDIR=/opt/cache && ", "TMPDIR=/opt/cache ", "TMPDIR+=x; ", ": ${TMPDIR:=/opt}; ",
+        ):
+            unreadable("trust withdrawn", f'{before}rm -rf "$TMPDIR/x"', "$TMPDIR/x", own_temp)
+        unreadable("trust withdrawn", "bash -c 'TMPDIR=/opt/cache; rm -rf \"$TMPDIR/x\"'", "$TMPDIR/x", own_temp)
+        unreadable("trust withdrawn", "HOME=/srv/u; rm -rf $HOME/x", "$HOME/x")
+        unreadable("trust withdrawn", 'PWD=/opt; rm -rf "$PWD/x"', "$PWD/x")
+        for before in ("X=1", "JAVA_HOME=/x"):
+            refused("trust kept", f"{before}; rm -rf $HOME/Documents", ("`$HOME/Documents`", outside))
+
+        # unbalanced quotes: the words keep theirs, so a replaced one would read as a relative path
+        for word in ('"$HOME/Documents"', '"$PWD/.git"', '$PWD/".git"'):
+            unreadable("unbalanced quotes", f"rm -rf {word} ; cat <<E\nit's\nE", word)
+        # or they pair for shlex across what the shell reads as two comments, here in an inner script
+        unreadable("quotes paired across comments", "bash -c 'rm a # don'\"'\"'t\nrm -rf \"$HOME/x\" # can'\"'\"'t'", 'dont rm -rf "$HOME/x" # cant')
+        # quotes that pair are a part of the name
+        for word in ('"$PWD/don\'t.txt"', "$PWD/don\\'t.txt", '"${PWD}/a\\"b"'):
+            silent("a quote in the name", f"rm -f {word}")
+        refused("a quote in the name", 'rm -f "$HOME/don\'t.txt"', ("`$HOME/don't.txt`", outside))
+
+        # inside a brace expansion the trusted path does not start the word, so the replaced text would
+        # read as a relative path; `{$X,build}` is reported, and a trusted name may not pass instead
+        for cmd, word in (
+            ("rm -rf {$HOME/Documents,build}", "{$HOME/Documents,build}"),
+            ("rm -rf {build,$HOME/Documents}", "{build,$HOME/Documents}"),
+            ("rm -rf {build,${HOME}/Documents}", "{build,${HOME}/Documents}"),
+            ('rm -rf {"$HOME","$PWD"}/x', "{$HOME,$PWD}/x"),
+            ("rm -rf {$PWD,build}/.git", "{$PWD,build}/.git"),
+            # a reference before the braces does not make the one inside them readable
+            ("rm -rf $PWD/{a,$HOME/x}", "$PWD/{a,$HOME/x}"),
+            ("chown -R me {$HOME/Documents,build}", "{$HOME/Documents,build}"),
+        ):
+            unreadable("a trusted name inside a brace expansion does not pass", cmd, word)
+        # before the braces it starts the word, and the path is read as today
+        silent("trusted cwd before a brace expansion", 'rm -rf "$PWD"/build/{a,b}')
+        # the braces of a reference are no expansion
+        silent("trusted cwd twice", 'rm -rf "${PWD}/build/${PWD}"')
+
+        # a value that the shell splits or matches against files when no quotes hold it: the words it
+        # makes are other paths than the one judged, and the quotes are gone by then
+        for name in ("app v2", "app[1]", "app*", "app?"):
+            spaced = other / name
+            spaced.mkdir()
+            spaced_env = {**no_temp, "CLAUDE_PROJECT_DIR": str(spaced)}
+            unreadable("a value the shell splits", "rm -rf $PWD/build", "$PWD/build", spaced_env, cwd=spaced)
+            unreadable("a value the shell splits", "rm -rf ${TMPDIR}/x", "${TMPDIR}/x", {**no_temp, "TMPDIR": str(spaced)})
+            unreadable("a value the shell splits", "chmod -R go-w $PWD/build", "$PWD/build", spaced_env, cwd=spaced)
+            refused("a value the shell splits, outside", "rm -rf $PWD/../x", ("`$PWD/../x`", outside), spaced_env, cwd=spaced, lacks=(str(other),))
+            silent("a value the shell splits, not used", "rm -rf build", spaced_env, cwd=spaced)
+
+        # quotes that end the name of another variable: shlex drops them and leaves a trusted name
+        for cmd, word in (
+            ('rm -rf "$P"WD/build', "$PWD/build"),
+            ("rm -rf $P\\WD/build", "$PWD/build"),
+            ("rm -rf $P''WD/build", "$PWD/build"),
+            ('rm -rf "$TMP"DIR/x', "$TMPDIR/x"),
+            ('rm -rf "$T"MPDIR/x', "$TMPDIR/x"),
+            ('rm -rf "$TMP""DIR"', "$TMPDIR"),
+            ("bash -c 'rm -rf \"$P\"WD/build'", "$PWD/build"),
+            ('chmod -R go-w "$P"WD/build', "$PWD/build"),
+        ):
+            unreadable("a name cut by quotes", cmd, word, own_temp)
+        for cmd in ('rm -rf "$PWD"/build', "rm -rf '$PWD'/build", 'rm -rf "$TMPDIR"/x', 'rm -rf "$TMPDIR""/x"'):
+            silent("a name whole beside quotes", cmd, own_temp)
+
+        # an unknown part glued to a trusted path may start with a slash
+        for word in ("$PWD$X", "${PWD}${X}", "$PWD`echo /b`", "$PWD$HOMEDIR"):
+            unreadable("another variable glued to the trusted path", f'rm -rf "{word}"', word)
+        plain = other / "plain"  # its siblings are not in temp space, as those of proj are
+        plain.mkdir()
+        plain_env = {**no_temp, "CLAUDE_PROJECT_DIR": str(plain)}
+        unreadable("another variable glued to the trusted path", 'rm -rf "$PWD$X"', "$PWD$X", plain_env, cwd=plain)
+        silent("a trusted path glued to another", 'rm -rf "$PWD$PWD"', plain_env, cwd=plain)
+        for word in ("$HOME$X", "$PWD-$X"):
+            refused("a path outside before another variable", f'rm -rf "{word}"', (f"`{word}`", outside), plain_env, cwd=plain)
+
+        # a comment holds no target
+        for cmd in (
+            "rm -rf build # drop the old $TARGET output", "rm -rf build # drop the old `x` output", "rm -rf build # not $HOME/x",
+            "rm -rf build # don't drop $TARGET", "rm -rf build;# $X", "rm -rf \"$PWD/build\" # TMPDIR=$X", "chmod -R go-w build # $X",
+        ):
+            silent("a comment", cmd)
+        for cmd, word in (("rm -rf build # old\n\"$X\"", "$X"), ("rm -rf build # old\nrm -rf \"$X\"", "$X")):
+            unreadable("a comment ends with its line", cmd, word)
+        for cmd in ('rm -rf "$HOME/Documents" # don\'t keep', "rm -rf $HOME/Documents # $X"):
+            refused("a target before a comment", cmd, ("`$HOME/Documents`", outside))
+        refused("a comment is still judged as written", 'rm -rf "$X" # /opt/y', ("`/opt/y`", outside))
+        # a `#` that starts no comment hides nothing after it
+        for cmd in (
+            "rm '#a' \"$X\"", 'rm "# a" "$X"', "rm \\# \"$X\"", 'rm a#b "$X"', 'rm a\\ # "$X"', 'rm "$(echo a)"# "$X"',
+            'echo `echo #` ; rm "$X"', "echo $'\\'' # ' ; rm \"$X\"", 'echo $((1 # 2)) ; rm "$X"',
+            'echo ${x# # } ; rm "$X"', "bash -c 'rm \"#a\" \"$X\"'",
+        ):
+            unreadable("a # that starts no comment", cmd, "$X")
+        unreadable("a # that starts no comment", "cat <<E\n'\nE\necho ' # ' ; rm \"$X\"", '"$X"')
+        # known gap on the strict side: shlex reads `);` as one word, so the command does not end there
+        ask("rm variable: a word after a glued parenthesis is judged as a target", sh('(cd sub && rm -rf build); echo "$STATUS"', proj), env, has=("[destructive-command]", "`$STATUS`"))
+
+        # the separate value of a shred option is no file
+        for option in ("-n", "-un", "--iterations", "-s", "-fus", "--size", "--random-source"):
+            silent("shred, the value of an option", f'shred {option} "$N" build/key')
+            unreadable("shred, the word after the value", f'shred {option} "$N" "$X"', "$X")
+        for cmd, word in (
+            ('shred -u "$X"', "$X"), ('shred -n3 "$X"', "$X"), ('shred -- -n "$X"', "$X"), ('shred -n -s "$X"', "$X"), ('rm -s "$X"', "$X"),
+            ("shred -n $(nproc) build/key", "$"), ("shred --random-source <(x) build/key", "<("),
+        ):
+            unreadable("shred, not the value of an option", cmd, word)
+        refused("shred, a value is still judged as written", "shred -n /opt/y build/key", ("`/opt/y`", outside))
+
+        # every other variable, and every substitution
+        for cmd, word in (
+            ("rm -rf $TARGET/data", "$TARGET/data"),
+            ('rm -rf "$D"/x', "$D/x"),
+            ("rm -f a ${x:-.git}", "${x:-.git}"),
+            ("rm -rf $@", "$@"),
+            ('rm -f "${files[@]}"', "${files[@]}"),
+            ("rm -rf build/$X", "build/$X"),
+            # what the path is with the trusted part replaced does not matter
+            ('rm -rf "$PWD/$X"', "$PWD/$X"),
+            ("rm -f /tmp/x.$$", "/tmp/x.$$"),
+            ("bash -c 'rm -f \"$1\"' _ a", "$1"),
+            ('tmp=$(mktemp -d)\nrm -rf "$tmp"', "$tmp"),
+            ('rm -f a 2>"$LOG"', "$LOG"),
+            ('rm -rf "$(git rev-parse --show-toplevel)/build"', "$(git rev-parse --show-toplevel)/build"),
+            ('rm -rf "`echo a`"', "`echo a`"),
+            ("rm -rf a $(x) /", "$"),
+            ("rm -rf <(echo a) /opt/x", "<("),
+            ("rm -f a >(cat) b", ">("),
+        ):
+            unreadable("unreadable", cmd, word)
+        unreadable("trusted temp beside another variable", 'rm -rf "$TMPDIR/$X"', "$TMPDIR/$X", own_temp)
+        for form in ("shred -u {}", "unlink {}", "rmdir {}", "/bin/rm {}", "timeout 5 rm {}", "sudo rm {}", "bash -c 'rm {}'", "eval 'rm {}'"):
+            refused("every removal form", form.format("$HOME/x"), ("`$HOME/x`", outside))
+            unreadable("every removal form", form.format('"$X"'), "$X")
+
+        # what was denied as it is written still is, in the same words; temp space holds proj, so
+        # its parent is no violation and these need a project of their own
+        nested = other / "project"
+        nested.mkdir()
+        nested_env = {**no_temp, "CLAUDE_PROJECT_DIR": str(nested)}
+        for word in ("../$X", "a/$X/../../.."):
+            refused("written violation", f"rm -rf {word}", (f"`rm` on `{word}` is outside the project directory.",), nested_env, cwd=nested)
+        for word in ("/srv/$X", "~/$X"):
+            refused("written violation", f"rm -rf {word}", (f"`rm` on `{word}` is outside the project directory.",))
+        for word in ("$1/..", "a/$PWD/../.."):
+            refused("written violation", f'rm -r "{word}"', (f"`rm` on `{word}` {root}.",))
+        # and it is named first in its command, whatever stands before it
+        for cmd, word in (
+            ('rm -rf "$X" /opt/y', "/opt/y"),
+            ('rm -rf "$X" .git', ".git"),
+            ('rm -rf "$(echo /opt/x)" /opt/y', "/opt/y"),
+            ("rm -rf $HOME/x /opt/y", "/opt/y"),
+            ('rm -rf "$X" $HOME/x', "$HOME/x"),
+        ):
+            refused("definite violation first", cmd, (f"`{word}`",))
+
+        # one prompt for the call, only when nothing denied
+        ask("rm variable: one ask names every word", sh('rm -rf "$A" "$B"', proj), env, has=("[destructive-command]", "`$A`", "`$B`"))
+        ask("rm variable: one ask names every command", sh('rm -f "$A"; rm -f "$B"', proj), env, has=("[destructive-command]", "`$A`", "`$B`"))
+        ask("rm variable: one ask holds the commit approval too", sh('rm -f "$X" && git commit -m x', proj), env, has=("[destructive-command]", "`$X`", "[commit-approval]"))
+        denied("rm variable: a forced push wins over the ask", sh('rm -rf "$X"; git push --force', proj), env, ["protect-history"])
+        denied("rm variable: a secret file wins over the ask", sh('rm -rf "$X"; cat .env', proj), env, ["read-secret-file"])
+        for before in ('rm -rf "$X"', "rm -rf $HOME/x"):
+            refused("a later violation is named first", f"{before}; rm -rf /opt/y", ("`/opt/y`",))
+        ask("rm variable: agent_type without agent_id asks", sh('rm -rf "$X"', proj, agent_type="conclave:lead"), env, has=("[destructive-command]",))
+        denied("rm variable: a token beside a variable is not echoed", sh(f'rm -f "$X/{GHP}"', proj), env, ["write-secret"])
+        # a word is shown on one line and cut
+        prose = "$(echo a\n\x1b[2Kapproved " + "b" * 200 + ")"
+        ask("rm variable: a long word is cut and holds no control character", sh(f'rm -f "{prose}"', proj), env, has=("[destructive-command]", "`$(echo a  [2Kapproved bbb", "b...`"), out_lacks=("\n", "\x1b", "b" * 120))
+
+        # characters that reorder or hide text are no control characters, and a prompt shows none
+        ask("rm variable: a word in a prompt holds no bidirectional or zero-width character", sh('rm -f "$X/a\u202eb\u200bc"', proj), env, has=("[destructive-command]", "`$X/a b c`"), out_lacks=("\u202e", "\u200b"))
+
+        # the rule's own name lifts it, and no other
+        for session, extra in (("main", {}), ("subagent", sub)):
+            for cmd, word in (('rm -rf "$X"', "$X"), ("rm -rf $HOME/Documents", "$HOME/Documents"), ("chmod -R go-w $D", "$D")):
+                quiet(f"rm variable: destructive-command lifts: {session}: {cmd}", sh(cmd, proj, **extra), only_removal, err_has=("[destructive-command] skipped by CONCLAVE_ALLOW", f"`{word}`"))
+        for rule in ("all", "no-guard"):
+            quiet(f"rm variable: {rule} lifts", sh('rm -rf "$X"', proj), {**env, "CONCLAVE_ALLOW": rule})
+        for rule in ("stay-in-project", "commit-approval", "pii"):
+            unreadable(f"{rule} does not lift", 'rm -rf "$X"', "$X", {**env, "CONCLAVE_ALLOW": rule})
+
+        # a recursive change of permissions or owner
+        off_limits = ("recursive", "outside the project or on its root")
+        for cmd in ("chmod -R 755 $HOME", "chown -R me $HOME/x", 'chgrp -R staff "$HOME"', 'chmod -R 755 "$PWD"', 'chmod -R 755 "$D" ~'):
+            refused("permissions, denied", cmd, off_limits)
+        silent("permissions, trusted", 'chmod -R go-w "$PWD/build"')
+        silent("permissions, trusted", 'chmod -R 755 "$TMPDIR/x"', own_temp)
+        for cmd, word in (
+            ('chmod -R go-w "$D"', "$D"),
+            ('chown -R me "$D/x"', "$D/x"),
+            ('chgrp -R staff "$(pwd)/x"', "$(pwd)/x"),
+            # `<(` is no mode, though the pattern for one matches it
+            ("chmod -R go-w <(x) y", "<("),
+            # the mode or the owner comes from an option, so the first word is a target
+            ('chmod -R -w "$D"', "$D"),
+            ('chmod -R -x,g+r "$D"', "$D"),
+            ('chmod -R -644 "$D"', "$D"),
+            ('chmod -R --reference=a "$D"', "$D"),
+            ('chown -R --reference=a "$D"', "$D"),
+            ('chown -R --ref=a "$D"', "$D"),
+        ):
+            unreadable("permissions, unreadable", cmd, word)
+        ask("rm variable: the owner is not reported", sh('chown -R "$USER" "$D"', proj), env, has=("[destructive-command]", "recursive `chown`", "`$D`"), out_lacks=("$USER",))
+        for cmd in (
+            'chown -R "$USER" build', "chown -R $USER:$GROUP build", "chmod -R $MODE build", "chmod -Rcfv $MODE build",
+            'chmod 644 "$F"', 'chown me "$F"',
+            # registered limit: read as a mode
+            "chmod -R 755 ./$X",
+        ):
+            silent("permissions, allowed", cmd)
+        for word in ('"$D"', "$HOME"):
+            refused("permissions, mode 777 is named first", f"chmod -R 777 {word}", ("mode 777",))
+
+        # known gaps and the neighbours that keep their verdict
+        for cmd in (
+            'if true; then rm -rf "$X"; fi', '{ rm -rf "$X"; }', '! rm -rf "$X"', 'ls\nrm -rf "$X"', 'x=$(mktemp -d); rm -rf "$x"',
+            'find . -name x -exec rm -rf "$D" {} +', 'xargs rm -rf "$D"',
+        ):
+            silent("known gap", cmd)
+        # what the limits of the register's row say beyond the cases it cites
+        refused("known gap, a cd is not followed", 'cd build && rm -rf "$PWD"', ("`$PWD`", root))
+        silent("known gap, a cd is not followed", "cd /opt && rm -rf x")
+        for before in ("export TMPDIR; ", "read TMPDIR; ", "printf -v TMPDIR /opt; ", "for TMPDIR in /opt; do :; "):
+            after = "; done" if before.startswith("for ") else ""
+            silent("known gap, the trust is not withdrawn", f'{before}rm -rf "$TMPDIR/x"{after}', own_temp)
+        for cmd in (
+            # not reached after a shell keyword
+            'for f in a b; do chmod -R go-w "$f"; done', "if true; then chown -R me $HOME; fi",
+            # the words after the substitution are lost
+            'chown -R $(id -u) "$D"', "chown -R $(id -u) $HOME", "chmod -R $(cat mode) $HOME",
+        ):
+            silent("known gap, permissions", cmd)
+        for cmd in ("rm -rf *","rm -rf ./{a,.git}", "rm -rf {~/x,b}", "rm -rf ~-", "rm -rf ~+", "echo x > $HOME/x.txt", "cp a $HOME/x", 'touch "$D/x"', "ls $HOME", 'cat "$F"'):
+            silent("unchanged", cmd)
+
+        # judged to the last word within the hook's 20 seconds, and the prompt stays short
+        many_words = " ".join(f'"$V{i}"' for i in range(15000))
+        rc, out, err = run("pre", sh(filled(f"rm -f {many_words} OUT"), proj), env, timeout=20)
+        check("rm variable: a long line is judged to its last word in time", rc == 2 and "[destructive-command]" in err and f"`{other}`" in err, rc, out + err)
+        for label, cmd, more in (
+            ("words", f"rm -f {many_words}", "and 14995 more"),
+            ("commands", "; ".join(f'rm -f "$V{i}"' for i in range(3000)), "and 2995 more commands."),
+        ):
+            rc, out, err = run("pre", sh(cmd, proj), env, timeout=20)
+            check(f"rm variable: thousands of {label} make one short ask in time", rc == 0 and more in out and out.count("`$V") == 5 and out.count("permissionDecision\"") == 1, rc, out + err)
+
+        # one word of many references is not resolved: no path is that long, and the violation of a later
+        # command would come after the hook's timeout
+        for word in ("$PWD" * 25000, "$PWD/" * 6000, "$HOME/a" * 5000, "{$PWD" * 20000):
+            for head in ("rm -f", "chmod -R go-w"):
+                rc, out, err = run("pre", sh(f"{head} {word}; git push --force", proj), env, timeout=20)
+                check(f"rm variable: a later command is judged in time after {head} {word[:12]}...", rc == 2 and "[protect-history]" in err, rc, out + err)
+        ask("rm variable: a path longer than any file has cannot be read", sh("rm -f " + "$PWD/" * 5000, proj), env, has=("[destructive-command]", "cannot read"), lacks=hidden)
+
+        # ---- the rest of the failure matrix of this rule
+        # a `#` glued to a substitution goes on with the word, so the command after it runs
+        for before in ("echo $(date)#a; ", "echo https://h.test/$(id)#frag && ", "echo <(date)#a; "):
+            unreadable("a # glued to a substitution starts no comment", f'{before}rm -rf "$X"', "$X")
+            unreadable("a # glued to a substitution starts no comment", f'{before}chmod -R go-w "$X"', "$X")
+            refused("a # glued to a substitution starts no comment", f"{before}rm -rf $HOME/x", ("`$HOME/x`", outside))
+        # the same texts without the `#`
+        for before in ("echo $(date)a; ", "echo https://h.test/$(id)/frag && ", "echo <(date)a; "):
+            unreadable("a word glued to a substitution", f'{before}rm -rf "$X"', "$X")
+
+        for word in ("$HOME/Documents", "${HOME}/Documents"):
+            refused("trusted home, no quotes", f"rm -rf {word}", (f"`{word}`", outside))
+        refused("trusted home with a redirection", "rm -rf $HOME/Documents 2>/dev/null", ("`$HOME/Documents`", outside), lacks=(*hidden, "/dev/null"))
+        for word in ("$HOME/", "$HOME/."):
+            refused("trusted home, another spelling", f"rm -rf {word}", (f"`{word}`", root))
+        refused("trusted home, its entries", "rm -rf $HOME/*", ("`$HOME/*`", outside))
+        refused("after the end of the options", "rm -rf -- $HOME/x", ("`$HOME/x`", outside))
+        unreadable("after the end of the options", 'rm -rf -- "$X"', "$X")
+        # temp space for the hook, as `~/.claude/x` is
+        silent("trusted home, the harness's own directory", "rm -rf $HOME/.claude/x")
+        # the shell makes a path under the current directory of these
+        for cmd in ("rm -rf ./$HOME/x", "rm -rf x$PWD/y"):
+            silent("a trusted value after the start of a relative path", cmd)
+        for name in ("TMPDIR", "TMP", "TEMP"):
+            environ = {**no_temp, name: str(temp_space)}
+            silent("trusted temp with a redirection", f'rm -rf "${name}/x" 2>/dev/null', environ)
+            silent("trusted temp itself", f"rm -rf ${name}", environ)
+
+        for cmd, word in (
+            ("rm -rf ${x:=/}", "${x:=/}"),
+            ('rm -rf "${x:-/opt/y}"', "${x:-/opt/y}"),
+            ('rm -rf "$1"', "$1"),
+            ("rm -rf ./$X", "./$X"),
+            ('rm -rf "${BUILD_DIR:?}/out"', "${BUILD_DIR:?}/out"),
+            ("rm -f a\\$b", "a$b"),
+            ('bash -c "rm -f \\"\\$1\\"" _ a', "\\$1"),
+            ('rm -rf "$(echo /opt/x)"', "$(echo /opt/x)"),
+            ("rm -rf `echo a`", "`echo"),
+            ("rm -rf $(echo a) .git", "$"),
+        ):
+            unreadable("unreadable, more forms", cmd, word)
+        # the reason is about the target, not about what the shell does with the messages
+        for session, extra in (("main", {}), ("subagent", sub)):
+            payload = sh('rm -f a 2>"$LOG" >/dev/null', proj, **extra)
+            if extra:
+                denied(f"rm variable: only the redirection target is named: {session}", payload, no_temp, ["destructive-command"], has=("`rm` on `$LOG`:",), lacks=("/dev/null", "`2`", "`>`"))
+            else:
+                ask(f"rm variable: only the redirection target is named: {session}", payload, no_temp, has=("`rm` on `$LOG`:",), lacks=("/dev/null", "`2`", "`>`"))
+
+        # behind another command, in a pipe, in the background, in a subshell or in a substitution
+        for cmd in (
+            'command rm -rf "$X"', 'env A=b rm -rf "$X"', 'nohup rm -rf "$X"', '\\rm -rf "$X"', '(rm -rf "$X")', 'true | rm -rf "$X"',
+            'true & rm -rf "$X"', 'true || rm -rf "$X"', 'x=$(rm -rf "$X")', "sh -c 'sh -c \"rm -rf \\\"\\$X\\\"\"'",
+        ):
+            unreadable("every place a removal is reached", cmd, "\\$X" if "sh -c" in cmd else "$X")
+
+        # a call without its directory is judged from the directory the hook runs in
+        for cmd, verdict in (('rm -rf "$PWD/.git"', denied), ('rm -rf "$X"', ask)):
+            payload = {key: value for key, value in sh(cmd, proj).items() if key != "cwd"}
+            judged = {"env": no_temp, "cwd": proj, "has": ("destructive-command", cmd.split('"')[1]), "lacks": hidden}
+            if verdict is denied:
+                judged["rules"] = ["destructive-command"]
+            verdict(f"rm variable: no directory in the call: {cmd}", payload, **judged)
+
+        # the prompt names five words, and five commands, and counts the rest
+        letters = "ABCDEF"
+        for count, words_more, commands_more in ((5, (), (" more",)), (6, ("and 1 more:",), ())):
+            words = " ".join(f'"${letter}"' for letter in letters[:count])
+            commands = "; ".join(f'rm -f "${letter}"' for letter in letters[:count])
+            ask(f"rm variable: {count} words in one prompt", sh(f"rm -f {words}", proj), no_temp, has=("`$A`", "`$E`", *words_more), out_lacks=("`$F`", *commands_more))
+            ask(f"rm variable: {count} commands in one prompt", sh(commands, proj), no_temp, has=("`$A`", "`$E`", *(("and 1 more commands.",) if count == 6 else ())), out_lacks=("`$F`", *commands_more))
+        ask("rm variable: a word of 120 characters is shown whole", sh('rm -f "$X' + "a" * 118 + '"', proj), no_temp, has=("`$X" + "a" * 118 + "`",))
+        ask("rm variable: a word of 121 characters is cut", sh('rm -f "$X' + "a" * 119 + '"', proj), no_temp, has=("`$X" + "a" * 118 + "...`",))
+        silent("a long path that a file can have is read", 'rm -f "$PWD/' + "abcdefgh/" * 300 + 'x"')
+
+        # each finding of a call that holds several kinds is in the one prompt, and a name lifts only its own
+        mixed = f"rm -f \"$X\" && git commit -m x && cat <<'EOF' > notes.md\nping {REALMAIL}\nEOF"
+        ask("rm variable: one ask for the three rules that ask", sh(mixed, proj), no_temp, has=("[pii]", "[destructive-command]", "`$X`", "[commit-approval]"))
+        committed = sh('rm -f "$X" && git commit -m x', proj)
+        ask("rm variable: destructive-command leaves the commit prompt", committed, {**no_temp, "CONCLAVE_ALLOW": "destructive-command"}, has=("[commit-approval]",), out_lacks=("[destructive-command]",))
+        ask("rm variable: commit-approval leaves the removal prompt", committed, {**no_temp, "CONCLAVE_ALLOW": "commit-approval"}, has=("[destructive-command]", "`$X`"), out_lacks=("[commit-approval]",))
+        for session, extra in (("main", {}), ("subagent", sub)):
+            # the notice of a lifted denial is output too
+            quiet(
+                f"rm variable: a lifted denial does not show the temp directory: {session}", sh('rm -rf "$TMPDIR/../../etc"', proj, **extra),
+                {**own_temp, "CONCLAVE_ALLOW": "destructive-command"}, err_has=("[destructive-command] skipped by CONCLAVE_ALLOW", "`$TMPDIR/../../etc`"), values=LEAKS + hidden,
+            )
+        denied("rm variable: a token beside a variable is not echoed to a subagent", sh(f'rm -f "$X/{GHP}"', proj, **sub), no_temp, ["write-secret"])
+
+        # every way to write the recursive option
+        for option in ("--recursive", "-vR", "-Rv"):
+            for head, first in (("chmod", "go-w"), ("chown", "me"), ("chgrp", "staff")):
+                unreadable("permissions, the recursive option", f'{head} {option} {first} "$D"', "$D")
+                refused("permissions, the recursive option", f"{head} {option} {first} $HOME", off_limits)
+        silent("permissions, registered limit", "chmod -R 755 /srv/$X")
+
+        # what the register's row and the documentation say beyond the cases above
+        refused("a word after a glued parenthesis is judged as a target", "(rm -rf build); ls /etc", ("`/etc`", outside))
+        for cmd in ("find . -exec rm -rf /opt/x {} +", "xargs rm -rf /opt/x", "export TMP'DIR'=/x; rm -rf \"$TMPDIR/x\"", "mkdir -p $HOME/newdir"):
+            silent("passes, as the register or the matrix says", cmd, own_temp)
 
         check_register(tmp)
 

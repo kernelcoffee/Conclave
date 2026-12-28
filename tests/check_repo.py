@@ -4484,8 +4484,14 @@ REGISTER_FACTS = {
                             "starts with a slash, a dot or a digit", "`a/..`", "`0777`",
                             "A checkout or restore of named files", "a checkout or restore that names the whole tree",
                             "`git checkout -f`", "`git switch --discard-changes main`", "`git restore --staged --worktree .`",
-                            # the word is judged as written, so a reader would expect a denial that does not come
-                            "A shell variable in a removal target is not expanded"],
+                            # not every hit is a denial: a target the check cannot read asks the user
+                            "raises a permission prompt",
+                            # nor is every target that holds a variable judged by the path the shell will remove
+                            "not by what the shell that runs the command holds", "A `cd` in the same text is not followed",
+                            "do not withdraw the trust",
+                            # and these pass, or hide a violation, where a reader would expect a prompt or a denial
+                            "A removal the check does not reach passes", "The words after an unquoted `$( )`",
+                            "are read as written"],
     "no-secret-in-output": ["its own name there does not lift it"],
 }
 # The same for an override, by variable and value.

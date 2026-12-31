@@ -56,6 +56,22 @@ line (an inline CONCLAVE_* assignment is itself denied):
   CONCLAVE_ALLOWED_HOSTS=a.com,b.org   extra hosts data may be sent to
   CONCLAVE_PII_ALLOW=you@your.org,Your Name      values the pii rule accepts (a public contact)
 
+What a command of a Bash call is. The text is read with the grammar of bash, and each command is
+judged once, with its own words. A newline or an operator ends a command, and a command starts after
+a reserved word (`then`, `do`, `{`, `!`) and in a function body. The script of `$( )`, backticks and
+`<( )`, of `bash -c` and `eval`, and of a heredoc that a shell reads are commands of the text too,
+and so is a heredoc whose text a substitution or a pipe gives to a shell, `eval` or `source` to run.
+The word that a `${NAME:-word}` puts in such a script is read as a part of it. A heredoc body that
+is only shown, written or taken as a message is text: it holds no command. A body fed to any other
+program is read as arguments of that program. No rule reads a comment, except the scan of the whole
+text for secrets.
+A text that cannot be followed, such as one with an unclosed quote, is read flat from the command that
+holds the opener: each line and each operator starts a command, and a comment is read as words. The
+flat part is read a second time as if a newline were a blank, with the quotes of its words removed,
+and once as a single command for the send, git and gh rules. So a word on a later line can be judged
+as an argument of a command before it.
+No value is followed: no assignment, `for` list, function call or `cd`.
+
 A deny or ask reason never contains the matched value. This is a tripwire against mistakes, not a
 security boundary: a command can always be written in a way the parser does not see.
 """
@@ -69,10 +85,11 @@ import re
 import shlex
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from enum import StrEnum
-from functools import cached_property, partial
+from functools import cache, cached_property, partial
 from pathlib import Path
+from typing import NoReturn
 
 # ---- configuration -----------------------------------------------------------
 ALLOW = {r.strip() for r in os.environ.get("CONCLAVE_ALLOW", "").split(",") if r.strip()}
@@ -141,6 +158,7 @@ PROTECTED_HOME_DIRS = [
     ".profile",
     ".bash_profile",
 ]
+PROTECTED_HOME_PATHS = [HOME / d for d in PROTECTED_HOME_DIRS]
 SYSTEM_DIRS = [
     "/etc",
     "/usr",
@@ -1114,6 +1132,9 @@ def redact(text: str, kind: TextKind = TextKind.FREE, layout: Layout | None = No
     return text, count
 
 
+# The answers about a path are kept for the length of the call: a text that is read flat gives the same
+# words several times.
+@cache
 def is_secret_file(path):
     name = Path(str(path)).name
     if not name:
@@ -1125,6 +1146,7 @@ def is_secret_file(path):
     return any(fnmatch.fnmatchcase(name.lower(), g.lower()) for g in SECRET_FILE_GLOBS)
 
 
+@cache
 def resolve(path, cwd):
     p = Path(os.path.expanduser(str(path)))
     if not p.is_absolute():
@@ -1135,6 +1157,7 @@ def resolve(path, cwd):
         return p
 
 
+@cache
 def under(path, root):
     try:
         Path(path).relative_to(root)
@@ -1143,14 +1166,12 @@ def under(path, root):
         return False
 
 
+@cache
 def under_protected_home(path):
     p = Path(os.path.expanduser(str(path)))
     if not p.is_absolute():
         return False
-    for d in PROTECTED_HOME_DIRS:
-        if under(p, HOME / d) or p == HOME / d:
-            return True
-    return False
+    return any(under(p, d) for d in PROTECTED_HOME_PATHS)
 
 
 def is_temp(path, data):
@@ -1210,9 +1231,27 @@ def head_is_pushed(cwd):
 
 
 # ---- command parsing -----------------------------------------------------------
+# output_reading, the PostToolUse side, reads OPERATORS, WRAPPERS, SHELLS and ASSIGNMENT as they are: a
+# change there changes how a tool result is redacted. What only the scanner knows stands beside them:
+# `builtin` in wrapper_end, SCRIPT_SHELL and SHELL_ASSIGNMENT.
 OPERATORS = {";", "&&", "||", "|", "|&", "&", "(", ")", ";;"}
 WRAPPERS = {"sudo", "env", "nice", "time", "nohup", "command", "exec", "stdbuf", "ionice", "doas", "timeout"}
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "fish"}
+# The names of the shells that run a heredoc or a pipe as their script, also with a version (`bash-5.2`).
+SCRIPT_SHELL = re.compile(r"(?:r?ba|z|da|r?k|mk|lk|pdk|a|ya|po|t?c|fi)?sh(?:-?[0-9][0-9.]*+)?")
+SHELL_VARIABLES = {"$SHELL", "${SHELL}", "$BASH", "${BASH}"}
+# With one of these and no command, sudo and doas start a shell.
+ROOT_SHELL_OPTIONS = {"-s", "-i", "--shell", "--login"}
+# With one of these a shell reads its script from its input, whatever words follow.
+SHELL_INPUT_OPTION = re.compile(r"-[A-Za-rt-z]*+s[A-Za-z]*+")
+# The options whose value is a file that the shell runs first, and the variables that name one.
+STARTUP_OPTIONS = ("--rcfile", "--init-file")
+STARTUP_ASSIGNMENT = re.compile(r"(?:BASH_)?ENV\+?=<\(")
+SOURCES = {".", "source"}
+# The files that are an open descriptor of the shell itself.
+DESCRIPTOR_FILE = re.compile(r"/(?:dev|proc/[^/]+)/fd/[0-9]+")
+# The descriptor in front of a redirection that the scanner leaves unmarked: a long one, or a variable.
+LONG_DESCRIPTOR = re.compile(r"[0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\}")
 
 
 def strict_tokens(cmd):
@@ -1231,141 +1270,84 @@ def tokenize(cmd):
     return cmd.split() if toks is None else toks
 
 
-# The removal check must tell a redirection from a file to remove, and the token list alone
-# cannot: shlex drops the quotes and the spacing, so `rm '>' .` reads like `rm > .` and
-# `rm 2 >f` like `rm 2>f`. The marks below come from the command text, one occurrence at a
-# time. A text that this scan and shlex split differently gets no mark at all, and a word
-# without a mark is judged as a file.
-IO_OPERATORS = {">", ">>", ">|", "<", "<>", ">&", "<&", "&>", "&>>", "<<<"}
+# The removal check must tell a redirection from a file to remove, and the words alone cannot:
+# `rm '>' .` reads like `rm > .` and `rm 2 >f` like `rm 2>f`. The scanner below knows what is quoted
+# and what is glued, so it marks each operator and its descriptor, and a word without a mark is
+# judged as a file.
 IO_DUPLICATORS = {">&", "<&"}
-# A run of operator characters, or a word with its quotes and escapes, as the shell splits them.
-# A carriage return is a letter here, as it is to the shell; shlex splits on it. The other things
-# that shlex reads otherwise have no match: `$'...'`, `$"..."`, backticks, `$[ ]`, and a `${ }` or a
-# quoted `$( )` that holds more than plain text, where a quote or a `>` changes meaning. Nor has an
-# escaped backslash outside quotes: the body of a heredoc loses one of the two, so `\\>` is a
-# file name there. A line continuation glued to a word is kept by shlex as a part of the name: one
-# glued before the word has no match, and one glued after it is a span of its own, so the scan has
-# one word more than shlex. In each case the two readings differ and nothing is marked.
-# Some of these openings are refused after a backslash too. Outside quotes the backslash has no
-# match, though `\$(` and `\${x}` are still read, because shlex and the scan split them alike.
-# Between double quotes `\$(`, `\${`, `\$[` and a backslash before a backtick are refused, since the
-# shell drops that backslash and shlex keeps it, which matters when the text is a script
-# (`bash -c "..."`); `\$'` and `\$"` there are refused only when the inner script is scanned.
-RAW_WORD = re.compile(
-    r"""
-    [;&|()<>]+
-    | \\\n (?= [ \t\n;&|()<>] | \Z )
-    | (?:
-        [^ \t\n;&|()<>'"\\$`]+
-        | \$ (?!['"{[])
-        | \$\{ [^ \t\n;&|()<>'"\\`{}]* \}
-        | \\ (?!\$['"({[]|[`\\\n]) .
-        | '[^']*'
-        | " (?:
-            [^"\\$`]
-            | \$ (?![({[])
-            | \$\{ [^()'"\\`{}]* \}
-            | \$\( (?: (?!case|<<) [^()'"\\`{}#] | '[^'"\\]*' )* \)
-            | \\ (?!\$[({[]|[`\n]) .
-          )* "
-      )+
-    """,
-    re.S | re.X,
-)
-# The quoted or escaped pieces of such a word; one group holds the text of the piece.
-QUOTED_PIECE = re.compile(r"""\\(.)|'([^']*)'|"((?:[^"\\]|\\.)*)\"""", re.S)
 # One digit: a longer number is an argument to some shells, and to bash when it is too large.
-DESCRIPTOR = re.compile(r"[0-9]")
+DESCRIPTOR = re.compile(r"[0-9](?=[<>](?!\())")
 DUPLICATED = re.compile(r"[0-9]+|-")
-# Linux passes no longer text to `bash -c`; the limit bounds the time the marks take, because a
-# hook that runs past its timeout blocks nothing.
-MARKED_TEXT_LIMIT = 128 * 1024
-PLAIN_TARGET = re.compile(r"[A-Za-z0-9_./:@%+,=~-]+")
+# Stands for the raw text of a substitution where a word is judged as a path: its slashes and `..`
+# are not part of the path. No variable name can be read across it.
+UNKNOWN_PART = "$()"
+# The same in a text that is read flat, where a parenthesis would end the command that holds it.
+FLAT_PART = "$"
+# A value that is only a name holds nothing of that kind, and stays as it is written.
+NAMED_VALUE = re.compile(r"\$\{[A-Za-z0-9_]+\}")
+# The path form of a word that is made of substitutions and variables only.
+VANISHING = re.compile(rf"(?:{re.escape(UNKNOWN_PART)}|\$[A-Za-z_][A-Za-z0-9_]*+|{NAMED_VALUE.pattern})++")
+# What stands in front of the word that `${NAME:-word}`, `${NAME=word}` or `${NAME:+word}` gives.
+WORD_GIVEN = re.compile(r"!?(?:[A-Za-z_][A-Za-z0-9_]*+|[0-9]++|[@*#?$!-])(?:\[.*?\])?:?[-=+]", re.S)
+GIVING_EXPANSION = re.compile(r"\$(?:\\\n)*+\{" + WORD_GIVEN.pattern, re.S)
+# Between the words that the shell makes of one given outside quotes. No word holds a NUL.
+SPLIT = "\0"
+BLANK_RUN = re.compile(r"[ \t\n]+")
 
 
 class Word(str):
-    """A shell word that carries its role in a redirection: `op` for the operator, `fd` for the
-    descriptor number attached in front of it."""
+    """A shell word that carries more than its text."""
 
+    # its role in a redirection: `op` for the operator, `fd` for the descriptor number in front of it
     redirect: str | None = None
+    # the word with each substitution as one UNKNOWN_PART, for a rule that judges a path or a host
+    path: str | None = None
+    # the words the command receives when each `${NAME:-word}` in it gives its word, and those that an
+    # extended pattern such as `@(a|b)` stands for
+    given: tuple[str, ...] = ()
+    # in a text that is read flat: its quotes pair, and the copy of its command without quotes tells
+    # which path it names
+    quoted: bool = False
+    # it is a `$( )` outside quotes with nothing but variables and other substitutions beside it, which
+    # may give no word, or a wrapper such as `sudo`
+    vanishes: bool = False
+    # what follows the last substitution of a word with a `$( )` outside quotes: the whole name of the
+    # file when that gives nothing or ends in a slash
+    tail: str = ""
+    # the words it receives when what stands between backticks in it is an `echo`: they were always
+    # judged as its arguments
+    printed: tuple[str, ...] = ()
+    # the exact text the shell passes on, when the word is itself a script, and where in it stand the
+    # substitutions, whose commands are those of the text around it: start, end, and what each gives
+    script: str | None = None
+    read: tuple[tuple[int, int, str], ...] = ()
 
 
-def unquoted(raw: str) -> str:
-    """The word that shlex reads from the raw text of one word. A second shlex pass would be
-    exact too, but slow enough on a very large command to run past the hook's timeout."""
-
-    def text(piece: re.Match[str]) -> str:
-        if piece[3] is None:
-            return piece[piece.lastindex]
-        # between double quotes a backslash escapes only a double quote or a backslash
-        return re.sub(r'\\(["\\])', r"\1", piece[3])
-
-    return QUOTED_PIECE.sub(text, raw)
+def path_form(word: str) -> str:
+    """The word as a path or a host is judged: what a substitution holds is no part of it."""
+    form = getattr(word, "path", None)
+    return word if form is None else form
 
 
-def redirect_words(cmd: str) -> tuple[list[str], bool]:
-    """The words of tokenize(cmd), with each redirection operator and its descriptor marked, and
-    whether the text was read for marks. A text without a removal command needs none."""
-    toks = strict_tokens(cmd)
-    if toks is None:
-        return cmd.split(), False
-    if not ("<" in cmd or ">" in cmd) or len(cmd) > MARKED_TEXT_LIMIT or not REMOVAL_NAME.search(cmd):
-        return toks, False
-    spans = list(RAW_WORD.finditer(cmd))
-    if len(spans) != len(toks):
-        return toks, False
-    for span, tok in zip(spans, toks, strict=True):
-        # segments takes a quoted `;` for the end of the command, so the words after it are lost
-        if unquoted(span.group()) != tok or (tok in OPERATORS and span.group() != tok):
-            return toks, False
-    words = list(toks)
-    for i, span in enumerate(spans):
-        # the raw text: a quoted operator is a word, and its text starts with the quote
-        if span.group() not in IO_OPERATORS:
-            continue
-        # The removal check skips a word that starts with a dash as an option. After an operator it
-        # is a file, or `>&-` with an argument glued to it, and neither would be judged.
-        after = toks[i + 1] if i + 1 < len(toks) else ""
-        if after.startswith("-") and not (after == "-" and toks[i] in IO_DUPLICATORS):
-            return toks, False
-        before = spans[i - 1] if i and spans[i - 1].end() == span.start() else None
-        words[i] = Word(toks[i])
-        words[i].redirect = "op"
-        # In `2&>f` the 2 is an argument. A digit glued to an operator before it, as in `>2>f`
-        # (which bash rejects), gets no mark and is judged as a file, the stricter reading.
-        if (
-            before
-            and not span.group().startswith("&")
-            and DESCRIPTOR.fullmatch(before.group())
-            and (before.start() == 0 or cmd[before.start() - 1] in " \t\n")
-        ):
-            words[i - 1] = Word(toks[i - 1])
-            words[i - 1].redirect = "fd"
-    return words, True
+def script_form(word: str) -> str:
+    form = getattr(word, "script", None)
+    return word if form is None else form
 
 
-def plain_targets(toks: list[str]) -> bool:
-    """True when every redirection target in toks is a plain file name. eval joins its words
-    without their quotes, so a target such as 'x >' would read as an operator in the joined text."""
-    return all(
-        PLAIN_TARGET.fullmatch(word)
-        for before, word in zip(toks, toks[1:])
-        if before.strip("<>&|;()") == "" and ("<" in before or ">" in before)
-    )
+def spans_read(word: str, at: int = 0) -> dict[int, tuple[int, str]]:
+    """The substitutions of a word that is read as a script from the offset at on."""
+    return {at + start: (at + end, given) for start, end, given in getattr(word, "read", ())}
 
 
 # ---- heredocs ----------------------------------------------------------------------
-# A heredoc body is text only when the shell reads it as text, so the command is scanned
-# the way bash reads it: `<<` counts outside quotes and comments only, and anything the scan
-# does not model (backticks, `$[ ]`, `${ }`, `case`, a heredoc inside `( )`, an operator it
-# cannot read whole) leaves every body in place. An unquoted body (`<<EOF`) with a `$` or a
-# backtick in it is expanded by bash, so it is never text either.
-HEREDOC_OP = re.compile(r"""<<(-?)[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|\\?([A-Za-z_][A-Za-z0-9_.-]*))""")
-SHELL_BREAK = " \t\n;&|()<>"
 # Commands that show or write their input as it is.
 TEXT_SINKS = {"cat", "tee"}
+# Commands that start no shell, whatever shell one of their words names.
+STARTS_NO_SHELL = TEXT_SINKS | {"git", "gh", "grep"}
 # Subcommands that take a heredoc or an argument as message text and never run it.
 GIT_MESSAGE_SUBS = {"commit", "tag", "notes"}
+# Those whose message is scanned for personal data.
+GIT_SCANNED_SUBS = ("commit", "tag")
 GH_BODY_SUBS = {("pr", "create"), ("pr", "edit"), ("pr", "comment"), ("pr", "review"), ("pr", "merge"),
                 ("issue", "create"), ("issue", "edit"), ("issue", "comment"), ("release", "create"),
                 ("release", "edit")}
@@ -1382,177 +1364,9 @@ GIT_MESSAGE_OPTS = {"-m", "--message"}
 GIT_SHORT_MESSAGE = re.compile(r"-[asnvqeziop]*m")
 GH_MESSAGE_OPTS = {"-b", "--body", "-t", "--title", "--subject", "-n", "--notes"}
 ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-# Stands for the `$` of the substitution being classified, so its word can be found.
-SUBST_MARK = "\x00"
-
-
-class Frame:
-    """A context met while scanning a command: the top level, `$(`, `(` or a double quote."""
-
-    def __init__(self, kind, start):
-        self.kind = kind
-        self.start = start  # first offset inside the context
-        self.end = None  # offset of the closing character
-        self.breaks = []  # (start, end) of each statement break: ; ;; && || & newline
-
-    def statement(self, at, length):
-        """(start, end) of the statement of this context that holds offset at."""
-        start = max((e for s, e in self.breaks if e <= at), default=self.start)
-        end = min((s for s, e in self.breaks if s >= at), default=length if self.end is None else self.end)
-        return start, end
-
-
-class Heredoc:
-    def __init__(self, frames, op, match):
-        self.frames = frames  # contexts holding the operator, from the top level in
-        self.op = op  # (start, end) of the operator
-        self.strip = bool(match.group(1))
-        self.word = match.group(2) or match.group(3) or match.group(4)
-        self.unquoted = match.group(4) is not None and "\\" not in match.group(0)
-        self.body = (0, 0)  # the body; the terminator line follows it
-
-
-def _quote_end(cmd, i):
-    """Offset after the '...' or $'...' string at i; None when it is not closed."""
-    if cmd[i] == "'":
-        end = cmd.find("'", i + 1)
-        return None if end < 0 else end + 1
-    j = i + 2
-    while j < len(cmd):
-        if cmd[j] == "\\":
-            j += 2
-        elif cmd[j] == "'":
-            return j + 1
-        else:
-            j += 1
-    return None
-
-
-def _read_bodies(cmd, i, pending, frame, docs):
-    """Read the bodies of the pending heredocs after the newline at i.
-
-    Returns the offset of the newline that ends the last terminator, or None when a body
-    is not closed the way bash closes it.
-    """
-    for doc in pending:
-        if doc.frames[-1] is not frame:
-            return None
-        body = k = i + 1
-        while True:
-            if k > len(cmd):
-                return None
-            e = cmd.find("\n", k)
-            e = len(cmd) if e < 0 else e
-            line = cmd[k:e]
-            text = line.lstrip("\t") if doc.strip else line
-            if text == doc.word:
-                break
-            # inside $( ), bash also ends the body at a line that only starts with the word
-            if len(doc.frames) > 1 and text.startswith(doc.word):
-                return None
-            # an unquoted body joins a line that ends in a backslash to the next one
-            if doc.unquoted and (len(line) - len(line.rstrip("\\"))) % 2:
-                return None
-            if e == len(cmd):
-                return None
-            k = e + 1
-        doc.body = (body, k)
-        docs.append(doc)
-        i = e
-    pending.clear()
-    return i
-
-
-def scan_heredocs(cmd):
-    """(heredocs, cuts) of cmd read as bash reads it; None when it holds what the scan does not model.
-
-    cuts are the comments and heredoc operators: text that is not a shell word.
-    """
-    n = len(cmd)
-    stack = [Frame("top", 0)]
-    pending, docs, cuts = [], [], []
-    i = 0
-    while i < n:
-        c, f = cmd[i], stack[-1]
-        if c == "\\":
-            i += 2
-        elif c == "`" or cmd.startswith(("$[", "${"), i):
-            return None
-        elif f.kind == '"':
-            if c == '"':
-                f.end = i
-                stack.pop()
-                i += 1
-            elif cmd.startswith("$(", i):
-                stack.append(Frame("$(", i + 2))
-                i += 2
-            else:
-                i += 1
-        elif c == "'" or cmd.startswith("$'", i):
-            i = _quote_end(cmd, i)
-            if i is None:
-                return None
-        elif c == '"':
-            stack.append(Frame('"', i + 1))
-            i += 1
-        elif c == "#" and (i == 0 or cmd[i - 1] in SHELL_BREAK):
-            end = cmd.find("\n", i)
-            end = n if end < 0 else end
-            cuts.append((i, end))
-            i = end
-        elif cmd.startswith("$(", i):
-            stack.append(Frame("$(", i + 2))
-            i += 2
-        elif c == "(":
-            stack.append(Frame("(", i + 1))
-            i += 1
-        elif c == ")":
-            if f.kind == "top":
-                return None
-            f.end = i
-            stack.pop()
-            i += 1
-        elif cmd.startswith("<<<", i):
-            i += 3
-        elif cmd.startswith("<<", i):
-            m = HEREDOC_OP.match(cmd, i)
-            if not m or (m.end() < n and cmd[m.end()] not in SHELL_BREAK):
-                return None
-            pending.append(Heredoc(tuple(stack), (i, m.end()), m))
-            cuts.append((i, m.end()))
-            i = m.end()
-        elif c == "\n":
-            f.breaks.append((i, i + 1))
-            i = _read_bodies(cmd, i, pending, f, docs) if pending else i + 1
-            if i is None:
-                return None
-        elif c in ";&|":
-            w = 2 if cmd.startswith(("&&", "||", ";;"), i) else 1
-            redirect = c == "&" and w == 1 and (cmd[i - 1 : i] in ("<", ">") or cmd[i + 1 : i + 2] == ">")
-            if not (c == "|" and w == 1 or redirect):  # a pipe continues the statement
-                f.breaks.append((i, i + w))
-            i += w
-        elif (
-            cmd.startswith("case", i)
-            and (i == 0 or cmd[i - 1] in SHELL_BREAK)
-            and cmd[i + 4 : i + 5] in ("", *SHELL_BREAK)
-        ):
-            return None  # its `pattern)` closes no `(`
-        else:
-            i += 1
-    if len(stack) != 1 or pending:
-        return None
-    return docs, cuts
-
-
-def _words(cmd, frame, at, blanks):
-    """Words of the statement of frame that holds offset at, with blanks spaced out; None if unbalanced."""
-    start, end = frame.statement(at, len(cmd))
-    chars = list(cmd[start:end])
-    for s, e in blanks:
-        for k in range(max(s, start), min(e, end)):
-            chars[k - start] = " "
-    return strict_tokens("".join(chars))
+# What the shell itself takes for an assignment in front of a command: also `NAME+=` and `NAME[expr]=`,
+# where expr may hold brackets of its own (`a[${b[0]}]=`).
+SHELL_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\[.*?\])?\+?=", re.S)
 
 
 def _message_args(toks):
@@ -1575,13 +1389,14 @@ def _names_stdin(args, opts):
     return False
 
 
-def _stdin_message(stage, words):
-    """True when a git or gh stage reads its stdin as message text and nothing it runs reads it.
+def _stdin_message(before, words):
+    """True when a git or gh stage reads its stdin as message text and nothing it runs reads it. before
+    is what stands in front of its words.
 
     That takes `-F -` (git commit/tag/notes) or `--body-file -` (gh), no editor option, and
     no `-c` or variable assignment that could name an editor or a hook to run instead.
     """
-    if any(ASSIGNMENT.match(t) for t in stage[: len(stage) - len(words)]):
+    if any(SHELL_ASSIGNMENT.match(t) for t in before):
         return False
     if any(t in EDITOR_OPTS for t in words):
         return False
@@ -1593,28 +1408,6 @@ def _stdin_message(stage, words):
         return _names_stdin(args, GIT_STDIN_OPTS)
     args = _message_args(words)
     return args is not None and _names_stdin(args, GH_STDIN_OPTS)
-
-
-def _sink_targets(toks):
-    """Files a pipeline of text sinks writes to; None when any stage is something else."""
-    if toks is None or any(t in OPERATORS and t not in ("|", "|&") for t in toks):
-        return None
-    targets, stage = [], []
-    for t in [*toks, "|"]:
-        if t not in ("|", "|&"):
-            stage.append(t)
-            continue
-        words = strip_wrappers(stage)
-        if not words or (Path(words[0]).name not in TEXT_SINKS and not _stdin_message(stage, words)):
-            return None
-        targets += [words[k + 1] for k in range(len(words) - 1) if words[k] in REDIRECTS]
-        if Path(words[0]).name == "tee":
-            targets += [
-                w for k, w in enumerate(words[1:], 1)
-                if not w.startswith("-") and w not in REDIRECTS and words[k - 1] not in REDIRECTS
-            ]
-        stage = []
-    return targets
 
 
 def _message_option(prefix, prev, git):
@@ -1630,154 +1423,2204 @@ def _message_option(prefix, prev, git):
     return not prefix.startswith("-") and prev in GH_MESSAGE_OPTS
 
 
-def _subst_use(cmd, doc, blanks):
-    """How a git or gh message command uses the `"$(cat <<EOF ...)"` argument holding doc.
+# ---- the commands of a command text --------------------------------------------------
+# One walk of the raw text, with the grammar of bash, finds every command and makes its words. The
+# reader that decides where a command ends is the one that decides what its words are, so a command
+# is judged with its own words and no others. A text it cannot follow is read flat (flat_commands).
+NESTING_LIMIT = 64
+# Characters of nested scripts read in one call; past the limit a script is read flat. No text a
+# system passes to a shell comes near it.
+READING_LIMIT = 1_000_000
+SCRIPT_DEPTH = 3
 
-    "message" when it is the value of a message option (`-m`, `--body`), "argument" for any
-    other argument after the subcommand (`-F` names a file), None when the command is not a
-    git or gh message command or the substitution comes before the subcommand, where it may
-    run (`git -c core.editor=...`).
-    """
-    if SUBST_MARK in cmd:
-        return None
-    mark = doc.frames[2].start - 2  # the `$` of its `$(`
-    toks = _words(cmd[:mark] + SUBST_MARK + cmd[mark + 1 :], doc.frames[0], doc.op[0], blanks)
-    if toks is None or any(t in OPERATORS for t in toks):
-        return None
-    words = strip_wrappers(toks)
-    args = _message_args(words)
+BLANKS = re.compile(r"(?:[ \t]|\\\n)*+")
+CONTINUED = re.compile(r"(?:\\\n)*+")
+PLAIN_RUN = re.compile(r"""[^ \t\n;&|()<>'"\\$`]++""")
+METACHARACTERS = " \t\n;&|()<>"
+WORD_END = " \t\n;&|)"
+CONTROL_OPERATOR = re.compile(r";;&|;;|;&|;|&&|&|\|\||\|&|\|")
+PIPES = ("|", "|&")
+CONTINUING = ("&&", "||", *PIPES)  # an operator at the end of a line goes on with the next one
+IO_TOKEN = re.compile(r"&>>|&>|<<<|<<-|<<|<&|<>|<|>>|>&|>\||>")
+QUOTED_RUN = re.compile(r'[^"\\$`]++')
+SINGLE_QUOTED = re.compile(r"'([^']*+)'")
+ANSI_QUOTED = re.compile(r"'((?:[^'\\]|\\.)*+)'", re.S)
+ANSI_ESCAPE = re.compile(
+    r"""\\(?:(?P<letter>[abeEfnrtv\\'"?])|(?P<octal>[0-7]{1,3})|x(?P<hex>[0-9A-Fa-f]{1,2})"""
+    r"|u(?P<short>[0-9A-Fa-f]{1,4})|U(?P<long>[0-9A-Fa-f]{1,8})|c(?P<control>.))",
+    re.S,
+)
+ANSI_LETTERS = {
+    "a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v",
+    "\\": "\\", "'": "'", '"': '"', "?": "?",
+}
+BACKTICK_BODY = re.compile(r"(?:[^`\\]|\\.)*+", re.S)
+# The backslashes the shell drops from the text of backticks before it reads that text.
+BACKTICK_ESCAPE = re.compile(r"\\([`$\\])")
+QUOTED_BACKTICK_ESCAPE = re.compile(r'\\([`$\\"])')
+# The same for the body of a heredoc with an unquoted delimiter.
+BODY_ESCAPE = re.compile(r"\\(?:([`$\\])|\n)")
+EXPANSION = re.compile(r"[\\$`]")
+BRACE_RUN = re.compile(r"""[^}'"\\$`<>]++""")
+BRACKET_RUN = re.compile(r"""[^\[\]'"\\$`]++""")
+# The pieces of a text in which a bracket or a parenthesis is searched for its match.
+QUOTED_OR_ONE = r"""\\.|\$\$|\$'(?:[^'\\]|\\.)*+'|'[^']*+'|"(?:[^"\\]|\\.)*+"|`(?:[^`\\]|\\.)*+`|."""
+# How many times its own length a text may be searched for the closers of brackets.
+SEARCHES = 16
+NESTED_PIECE = {
+    "(": re.compile(r"""[^()'"\\`$]++|""" + QUOTED_OR_ONE, re.S),
+    "[": re.compile(r"""[^\[\]'"\\`$]++|""" + QUOTED_OR_ONE, re.S),
+}
+EMPTY_PARENS = re.compile(r"\((?:[ \t]|\\\n)*+\)")
+# The start of `a[i + 1]=`, whose blanks and operators end no word in front of a command, and its end.
+SUBSCRIPTED = re.compile(r"[A-Za-z_][A-Za-z0-9_]*+(?=\[)")
+SUBSCRIPT_END = re.compile(r"\]\+?=")
+WORD_BREAK = r"(?=[ \t\n;&|()<>]|\Z)"
+IN_WORD = re.compile(r"(?:[ \t\n]|\\\n|#[^\n]*)*+in" + WORD_BREAK)
+ESAC_WORD = re.compile("esac" + WORD_BREAK)
+TIME_OPTIONS = re.compile(rf"(?:[ \t]++(?:-p|--){WORD_BREAK})*+")
+COPROC_NAME = re.compile(
+    r"[ \t]*+[A-Za-z_][A-Za-z0-9_]*+(?=[ \t]*+\(|[ \t]++(?:\{|\[\[|if|while|until|for|select|case)" + WORD_BREAK + ")"
+)
+EXTENDED_PATTERN = "?*+@!"
+RESERVED = {
+    "if", "then", "elif", "else", "fi", "while", "until", "do", "done", "for", "select", "case", "esac",
+    "function", "{", "}", "!", "coproc", "time", "[[",
+}
+FLAT_DROPPED = RESERVED - {"[["}
+FLAT_TOKEN = re.compile(
+    r"\n|;;&|;;|;&|;|&?[<>]++[&|]?|&&|&|\|\||\|&|\||[()`]"
+    r"|[A-Za-z_][A-Za-z0-9_]*+\[[^\n;&|()<>`\[\]]*+\]\+?=[^ \t\n;&|()<>`]*+|[^ \t\n;&|()<>`]++"
+)
+# The words and operators that shlex makes of a text whose quotes pair.
+PAIRED_TOKEN = re.compile(
+    r"""[ \t\r\n]++|[;&|()<>]++|(?:[^ \t\r\n;&|()<>'"\\]++|\\.|'[^']*+'|"(?:[^"\\]|\\.)*+")++""", re.S
+)
+QUOTED_PIECE = re.compile(r"""\\(.)|'([^']*)'|"((?:[^"\\]|\\.)*)\"""", re.S)
+# The characters that end a word of a flat text, and what stands for each inside a quoted one.
+HIDDEN = {ord(ch): 0xF0000 + ord(ch) for ch in METACHARACTERS + "`"}
+SHOWN = {hidden: ch for ch, hidden in HIDDEN.items()}
+JOINED_LINE = re.compile(r"\\(\n|.)", re.S)
+SHELL_SCRIPT_OPTION = re.compile(r"-[A-Zabd-z]*+c[A-Za-z]*+")
+SHELL_VALUE_OPTION = re.compile(r"[-+][A-NP-Za-np-z]*+[oO][A-Za-z]*+|--rcfile|--init-file")
 
-    def subst(t):
-        return "$(" in t or SUBST_MARK in t
 
-    if args is None or sum(map(subst, toks)) != sum(map(subst, args)):
-        return None
-    at = next((k for k, t in enumerate(args) if SUBST_MARK in t), None)
-    if at is None:
-        return None
-    prefix = args[at].split(SUBST_MARK, 1)[0]
-    prev = args[at - 1] if at else ""
-    return "message" if _message_option(prefix, prev, Path(words[0]).name == "git") else "argument"
+# Plain classes: the hook starts anew for every tool call, and importing dataclasses costs each call
+# several milliseconds.
+class Command:
+    """A simple command of a command text, with its own words and no others."""
+
+    __slots__ = (
+        "op", "piped", "words", "body", "pipe_to", "into", "message", "flat", "unquoted", "header",
+        "items", "nested", "outputs", "docs", "pipeline", "stage", "within", "holder", "direct", "top", "loose",
+        "substituted", "place", "start", "scripts", "takes", "opens", "keeps", "yields", "fed", "finished",
+    )
+
+    def __init__(
+        self, op: str = "", piped: bool = False, words: list[str] | None = None, flat: bool = False,
+        unquoted: bool = False, header: bool = False, items: bool = False,
+    ) -> None:
+        self.op = op  # the operator written before it; a newline is `;`
+        self.piped = piped  # it reads a pipe, its own or that of the compound around it
+        self.words: list[str] = [] if words is None else words
+        self.body: list[str] = []  # words of the heredoc bodies it reads as data
+        self.pipe_to: Command | None = None  # the simple command its output goes to
+        self.into: list[Command] = []  # or those of the compound that it goes to
+        # heredoc text that it takes from stdin as a git or gh message, or that a pipe carries to it
+        self.message = ""
+        self.flat = flat  # from the flat reading
+        self.unquoted = unquoted  # a flat command again, with the quotes of its words removed
+        self.header = header  # words that no command receives: a list, a pattern, a test, array items
+        # what only the reader uses
+        self.items = items  # the items of an array literal
+        self.nested: list[Command] = []
+        self.outputs: list[Command] = []  # those of nested that stand in a `>( )`
+        self.docs: list[_Heredoc] = []
+        self.pipeline: _Pipeline | None = None
+        self.stage = 0  # its place in the pipeline
+        self.within: list[Command] = []  # the commands of the compound it ends
+        self.holder: _Holder | None = None
+        self.direct = False  # in no substitution of the outer text
+        self.top = False  # nor in a compound of it
+        self.loose = False  # holds a substitution outside quotes
+        self.substituted: list[int] = []  # its words with a quoted one
+        self.place = 0  # of a command in a substitution: which word of the outer command that stands in
+        self.start = 0  # where the command itself begins, after assignments and wrappers
+        self.scripts: list[Command] | None = None  # those of its `-c` script, or of what it gives to eval
+        self.takes: bool | None = None  # its input runs as a script
+        self.opens: bool | None = None  # an `exec` that only redirects, see only_redirects
+        self.keeps: bool | None = None  # a body that is read as a script may be its own input too
+        self.yields = False  # its output runs as a script
+        self.fed = False  # the bodies of its heredocs were read as scripts
+        self.finished = False
 
 
-def _substitutions(text):
-    """The command text of each `$( )` and backtick substitution in text, outer and inner."""
-    found = [m.group(1) for m in re.finditer(r"`([^`]*)`", text)]
-    start = text.find("$(")
-    while start >= 0:
-        depth, k = 1, start + 2
-        while k < len(text) and depth:
-            depth += {"(": 1, ")": -1}.get(text[k], 0)
-            k += 1
-        found.append(text[start + 2 : k - 1 if depth == 0 else k])
-        start = text.find("$(", start + 2)
-    return found
+class Script:
+    """What a command text holds."""
+
+    __slots__ = ("commands", "flat_from", "uncommented", "bodies", "values", "reread", "whole")
+
+    def __init__(self, commands: list[Command], flat_from: int | None, uncommented: str, reader: "_Reader") -> None:
+        self.commands = commands
+        self.flat_from = flat_from  # where the flat reading begins
+        self.uncommented = uncommented
+        self.bodies = reader.bodies  # (files written, text body)
+        self.values = reader.values  # bodies used as an argument
+        # The flat part read again as shlex splits it and with the quotes of its words removed, and once
+        # as a single command: a quoted path, or an argument of several lines, is judged no less strictly
+        # than it was before the text was read flat.
+        self.reread = reader.reread
+        self.whole = reader.whole
 
 
-def split_heredocs(cmd):
-    """Return (cmd without its text heredoc bodies, [(files written, body)], [argument values],
-    [substitutions]).
+class _Pipeline:
+    __slots__ = ("stages", "plain", "known", "written", "targets", "readers")
 
-    A body is text when the whole pipeline it feeds shows, writes or takes it as a message:
-    cat and tee, or git commit/tag/notes and the gh subcommands that take a body, reading it
-    through `-F -` or `--body-file -`. Those bodies are removed, operator and terminator lines
-    kept, so a redirect target is still checked. A body inside `"$(cat <<EOF ...)"` is one
-    argument: removed when a git or gh message command takes it, and returned to be checked as
-    a filename unless it is a message option's value. An unquoted body with a `$` or backtick
-    is expanded by bash, so it always stays, and the commands of its substitutions are
-    returned to be checked. Every other body stays: it may run.
-    """
-    scan = scan_heredocs(cmd)
-    if scan is None:
-        return cmd, [], [], []
-    docs, cuts = scan
-    if any(f.kind == "(" for d in docs for f in d.frames):
-        return cmd, [], [], []
-    blanks = cuts + [d.body for d in docs]
-    removed, bodies, values, scripts = [], [], [], []
-    for d in docs:
-        body = cmd[d.body[0] : d.body[1]]
-        expands = d.unquoted and ("$" in body or "`" in body)
-        if expands:
-            scripts += _substitutions(body)
-        kinds = [f.kind for f in d.frames]
-        if kinds == ["top"]:
-            targets = _sink_targets(_words(cmd, d.frames[0], d.op[0], blanks))
-            if targets is None:
+    def __init__(self) -> None:
+        self.stages: list[Command] = []
+        self.plain = True  # simple commands only, with nothing written in front of them
+        # what _Reader.classify finds, once for all the bodies of the pipeline
+        self.known = False
+        self.written: list[str] = []  # the files it writes, when no stage runs or sends its input
+        self.targets: list[str] | None = None  # the same when a body it reads is text, None when it is not
+        self.readers: list[Command] = []  # the stages that take their input as a message
+
+
+class _Holder:
+    """The word of a command whose quoted `$( )` is being read."""
+
+    __slots__ = ("command", "index", "pieces", "count")
+
+    def __init__(self, command: Command, index: int, pieces: list[str]) -> None:
+        self.command = command
+        self.index = index
+        self.pieces = pieces
+        self.count = len(pieces)  # those in front of the substitution
+
+    def prefix(self) -> str:
+        """What the word holds before it. Joined only when asked for: a word may hold thousands."""
+        return "".join(self.pieces[: self.count])
+
+
+class _Cut:
+    """The last point between two commands with nothing open: a flat reading begins there."""
+
+    __slots__ = ("at", "count", "op", "piped", "pipeline", "feeds")
+
+    def __init__(
+        self, at: int = 0, count: int = 0, op: str = "", piped: bool = False, pipeline: _Pipeline | None = None,
+        feeds: tuple[int, int] | None = None,
+    ) -> None:
+        self.at = at
+        self.count = count  # commands read before it
+        self.op = op
+        self.piped = piped
+        self.pipeline = pipeline  # what the command after it belongs to
+        self.feeds = feeds  # the commands whose output goes to that one
+
+
+class _Heredoc:
+    __slots__ = ("delimiter", "quoted", "strip", "cut", "body", "expanded")
+
+    def __init__(self, delimiter: str, quoted: bool, strip: bool, cut: _Cut) -> None:
+        self.delimiter = delimiter
+        self.quoted = quoted
+        self.strip = strip
+        self.cut = cut
+        self.body = ""
+        self.expanded: tuple[str, dict[int, tuple[int, str]]] | None = None  # see _Reader.expanded_body
+
+
+class _Compound:
+    __slots__ = ("kind", "start", "piped", "pipeline", "feeds")
+
+    def __init__(
+        self, kind: str, start: int, piped: bool, pipeline: _Pipeline, feeds: tuple[int, int] | None
+    ) -> None:
+        self.kind = kind
+        self.start = start  # index of its first command
+        self.piped = piped
+        self.pipeline = pipeline
+        self.feeds = feeds  # the commands whose output it reads
+
+
+class _Unfollowed(Exception):
+    """The walk met a text it cannot follow."""
+
+
+class _Parts:
+    """The pieces of a word, in the forms Word carries."""
+
+    def __init__(self) -> None:
+        self.value: list[str] = []
+        self.script: list[str] = []
+        self.path: list[str] = []
+        self.given: list[str] = []
+        self.loose = False  # a `$( )` outside quotes is in it
+        # which of the pieces is a pattern, its alternatives, and whether it may match nothing
+        self.choices: list[tuple[int, list[str], bool]] = []
+        self.printed: list[str] | None = None  # kept from the first `echo` between backticks on
+        self.read: list[tuple[int, int, str]] = []
+        self.length = 0  # of the script form
+
+    def add(self, value: str, script: str | None = None, path: str | None = None, given: str | None = None) -> None:
+        script = value if script is None else script
+        path = value if path is None else path
+        self.value.append(value)
+        self.script.append(script)
+        self.path.append(path)
+        self.given.append(path if given is None else given)
+        if self.printed is not None:
+            self.printed.append(path)
+        self.length += len(script)
+
+    def add_substitution(self, raw: str, given: str = UNKNOWN_PART) -> None:
+        self.read.append((self.length, self.length + len(raw), given))
+        self.add(raw, path=UNKNOWN_PART, given=given)
+
+    def add_echo(self, raw: str, printed: str) -> None:
+        """The same for one that prints words the text names."""
+        if self.printed is None:
+            self.printed = list(self.path)
+        self.add_substitution(raw)
+        self.printed[-1] = printed
+
+    def add_pattern(self, raw: str, letter: str, alternatives: list[str]) -> None:
+        """Add the group of an extended pattern; the piece in front of it ends in the letter that makes it
+        one. `!( )` stands for every name but its alternatives, so it names none."""
+        if letter:
+            self.given[-1] = self.given[-1][:-1]
+        if letter != "!":
+            self.choices.append((len(self.given), alternatives, letter in ("?", "*")))
+        self.add(raw, path="*", given=letter + "*")
+
+    def tail(self) -> str:
+        """What follows the last substitution of a word with a `$( )` outside quotes."""
+        return "".join(self.path).rpartition(UNKNOWN_PART)[2] if self.loose else ""
+
+    def without_optional(self) -> list[str]:
+        """The pieces, with nothing in the place of each pattern that may match nothing."""
+        optional = {at for at, _, may_be_empty in self.choices if may_be_empty}
+        return ["" if at in optional else piece for at, piece in enumerate(self.given)]
+
+    def chosen(self) -> list[str]:
+        """The words that the patterns of the word stand for: the word without those that may match
+        nothing, and each alternative alone and in the place of its pattern, or only alone when those
+        words would be longer than any path."""
+        pieces = self.without_optional()
+        words = ["".join(pieces)] if any(may_be_empty for *_, may_be_empty in self.choices) else []
+        length = (sum(map(len, pieces)) + len(pieces)) * sum(len(alternatives) for _, alternatives, _ in self.choices)
+        for at, alternatives, _ in self.choices:
+            words += alternatives
+            if length <= LONGEST_PATH:
+                before, after = "".join(pieces[:at]), "".join(pieces[at + 1 :])
+                words += [before + alternative + after for alternative in alternatives]
+        return list(dict.fromkeys(words))
+
+    def word(self) -> str:
+        value, script, path = "".join(self.value), "".join(self.script), "".join(self.path)
+        if value == script == path:
+            return value
+        word, given = Word(value), "".join(self.given)
+        word.script, word.path, word.read = script, path, tuple(self.read)
+        if self.loose:
+            word.vanishes = VANISHING.fullmatch(path) is not None
+            word.tail = self.tail()
+        if given != path or self.choices:
+            forms = [given, *self.chosen()] if given != path else self.chosen()
+            word.given = tuple(part for form in forms for part in form.split(SPLIT) if part)
+        if self.printed is not None:
+            word.printed = tuple(part for part in "".join(self.printed).split(SPLIT) if part)
+        return word
+
+
+def ansi_text(quoted: str) -> str:
+    """The text of `$'...'`. It ends at a NUL, as in the shell, and holds nothing that a path or an
+    output stream refuses: an exception in a hook blocks nothing."""
+
+    def octets(m: re.Match[str]) -> bytes:
+        if m["letter"]:
+            return ANSI_LETTERS[m["letter"]].encode()
+        if m["octal"]:
+            return bytes([int(m["octal"], 8) & 0xFF])
+        if m["hex"]:
+            return bytes([int(m["hex"], 16)])
+        if m["control"]:
+            return b"\x7f" if m["control"] == "?" else bytes([ord(m["control"]) & 0x1F])
+        code = int(m["short"] or m["long"], 16)
+        return ("\ufffd" if code > 0x10FFFF or 0xD800 <= code <= 0xDFFF else chr(code)).encode()
+
+    pieces: list[bytes] = []
+    at = 0
+    for m in ANSI_ESCAPE.finditer(quoted):
+        pieces += [quoted[at : m.start()].encode("utf-8", "surrogatepass"), octets(m)]
+        at = m.end()
+    text = b"".join(pieces) + quoted[at:].encode("utf-8", "surrogatepass")
+    return text.split(b"\0", 1)[0].decode("utf-8", "replace")
+
+
+class _Reader:
+    """One walk of one text. It never denies: check_bash judges what it returns."""
+
+    def __init__(
+        self, text: str, depth: int, level: int, spent: list[int], known: dict[int, tuple[int, str]],
+        outer: bool = False,
+    ) -> None:
+        self.text = text
+        # the substitutions that the text around this one has read: start, end and what each gives
+        self.known = known
+        self.known_starts = sorted(known)
+        # the text to search for a closer in: no quote or bracket that one of those spans holds is one
+        self.plain = with_spans(text, [(at, known[at][0], "\0" * (known[at][0] - at)) for at in self.known_starts])
+        self.end = len(text)
+        self.depth = depth  # scripts given to a shell around this text
+        self.level = level  # contexts open around the current offset
+        self.spent = spent
+        self.outer = outer  # the text of the call itself
+        self.is_body = False  # a heredoc body, whose double quotes are letters
+        self.cut = _Cut()
+        self.comments: list[tuple[int, int]] = []
+        self.closers: dict[int, int | None] = {}  # offset of a `(` or `[` seen by matching: its closer
+        self.searched = 0  # characters that matching has gone over
+        self.bodies: list[tuple[list[str], str]] = []
+        self.values: list[str] = []
+        self.reached: dict[tuple[int, Callable[[Command], bool]], Command | None] = {}  # see downstream
+        self.handed: dict[tuple[int, Callable[[Command], bool]], bool] = {}  # see hands_on
+        self.asked: list[list[Command]] = []  # see option_script; kept so that their ids stay their own
+        self.messages: dict[int, int | None] = {}  # see message_place
+        self.reread: list[Command] = []
+        self.whole: list[Command] = []
+        self.listed: list[Command] = []  # the commands of this text, for input_runs
+        self.runs: bool | None = None
+
+    # ---- words
+    def deeper(self) -> None:
+        self.level += 1
+        if self.level > NESTING_LIMIT:
+            raise _Unfollowed
+
+    def at_word(self, i: int) -> bool:
+        """True when a word starts at i; `<(` and `>(` start one."""
+        return i < self.end and (self.text[i] not in METACHARACTERS or self.text.startswith(PROCESS_SUBSTITUTIONS, i))
+
+    def word(self, i: int, scope: "_Scope", owner: Command, extended: bool = True) -> tuple[str, int, bool]:
+        """(the word at i, the offset after it, whether it is written without any quoting). extended
+        reads `!(...)` and the like as a pattern; where a command may start, `!` is a word of its own."""
+        text = self.text
+        run = PLAIN_RUN.match(text, i)
+        if run and (run.end() == self.end or text[run.end()] in WORD_END):
+            return run[0], run.end(), True
+        parts, bare = _Parts(), True
+        while i < self.end:
+            run = PLAIN_RUN.match(text, i)
+            if run:
+                parts.add(run[0])
+                i = run.end()
+                if extended and text.startswith("(", i) and text[i - 1] in EXTENDED_PATTERN:
+                    after, alternatives = self.pattern_group(i + 1, scope, owner)
+                    parts.add_pattern(text[i:after], text[i - 1], alternatives)
+                    i, bare = after, False
                 continue
-            bodies.append((targets, body))
-        elif kinds == ["top", '"', "$("] and _words(cmd, d.frames[2], d.op[0], blanks) == ["cat"]:
-            use = _subst_use(cmd, d, blanks)
-            if use != "message":
-                values.append(body.rstrip("\n"))
-            if use is None:
+            if text.startswith("\\\n", i):
+                i += 2
                 continue
+            after = self.piece(i, parts, scope, owner, direct=True)
+            if after is None:
+                break
+            i, bare = after, False
+        return parts.word(), i, bare
+
+    def piece(self, i: int, parts: _Parts, scope: "_Scope", owner: Command, direct: bool = False) -> int | None:
+        """Read the quoted piece or the substitution at i, outside double quotes; None when there is none."""
+        text, ch = self.text, self.text[i]
+        if i in self.known:
+            return self.substitution_read(i, parts, quoted=False)
+        if ch == "'":
+            close = self.plain.find("'", i + 1)
+            if close < 0:
+                raise _Unfollowed
+            self.literal(i + 1, close, parts)
+            return close + 1
+        if ch == '"':
+            return self.double_quotes(i + 1, parts, scope, owner, direct)
+        if ch == "\\":
+            if i + 1 == self.end:  # the line it continues is missing
+                raise _Unfollowed
+            parts.add(text[i + 1])
+            return i + 2
+        if ch == "$":
+            return self.dollar(i, parts, scope, owner, quoted=False)
+        if ch == "`":
+            return self.backticks(i, parts, owner, quoted=False)
+        if text.startswith(PROCESS_SUBSTITUTIONS, i):
+            before = len(owner.nested)
+            after = self.substitution(i + 2, scope, owner, ")")
+            if ch == ">":
+                owner.outputs += owner.nested[before:]
+            owner.loose = True
+            parts.add_substitution(text[i:after])
+            return after
+        return None
+
+    def literal(self, start: int, stop: int, parts: _Parts, decoded: Callable[[str], str] = str) -> None:
+        """Add the text between single quotes. What the text around this one gives in it is expanded
+        already, so it is a substitution there and no letters."""
+        for at in self.known_starts[bisect.bisect_left(self.known_starts, start) :]:
+            if at >= stop:
+                break
+            parts.add(decoded(self.text[start:at]))
+            start = self.substitution_read(at, parts)
+        parts.add(decoded(self.text[start:stop]))
+
+    def substitution_read(self, i: int, parts: _Parts, quoted: bool = True) -> int:
+        """Take the substitution at i as it is: its commands are judged with the text around this one."""
+        end, given = self.known[i]
+        parts.loose = parts.loose or (not quoted and self.text.startswith("$(", i))
+        parts.add_substitution(self.text[i:end], given if quoted else BLANK_RUN.sub(SPLIT, given))
+        return end
+
+    def double_quotes(self, i: int, parts: _Parts, scope: "_Scope", owner: Command, direct: bool = False) -> int:
+        """Read up to the closing double quote. Before a `$` or a backtick the word keeps the backslash,
+        which tells it from a live one, and the script form drops it."""
+        text = self.text
+        parts.add("")
+        while i < self.end:
+            run = QUOTED_RUN.match(text, i)
+            if run:
+                parts.add(run[0])
+                i = run.end()
+            elif text[i] == '"':
+                return i + 1
+            elif text[i] == "\\":
+                escaped = text[i + 1 : i + 2]
+                if escaped in ('"', "\\"):
+                    parts.add(escaped)
+                elif escaped != "\n":
+                    parts.add("\\" + escaped, script=escaped if escaped in ("$", "`") else None)
+                i += 2
+            elif text[i] == "$":
+                i = self.dollar(i, parts, scope, owner, quoted=True, direct=direct)
+            else:
+                i = self.backticks(i, parts, owner, quoted=True)
+        raise _Unfollowed
+
+    def dollar(
+        self, i: int, parts: _Parts, scope: "_Scope", owner: Command, quoted: bool, direct: bool = False
+    ) -> int:
+        """Read what the `$` at i introduces; the text of a substitution stays in the word as written."""
+        text = self.text
+        if i in self.known:
+            return self.substitution_read(i, parts)
+        at = CONTINUED.match(text, i + 1).end()
+        opener, given = text[at : at + 1], UNKNOWN_PART
+        if opener == "'" and not quoted:
+            ansi = ANSI_QUOTED.match(self.plain, at)
+            if not ansi:
+                raise _Unfollowed
+            self.literal(*ansi.span(1), parts, ansi_text)
+            return ansi.end()
+        if opener == '"' and not quoted:
+            return self.double_quotes(at + 1, parts, scope, owner, direct)
+        if opener == "(":
+            after = self.arithmetic_end(at)
+            if after is not None:
+                self.deeper()
+                self.calculation(at + 2, after - 2, scope, owner)
+                self.level -= 1
+            else:
+                holder = _Holder(owner, len(owner.words), parts.value) if quoted and direct else None
+                after = self.substitution(at + 1, scope, owner, ")", holder)
+                if quoted:
+                    owner.substituted.append(len(owner.words))
+                else:
+                    owner.loose = parts.loose = True
+        elif opener == "{":
+            after, given = self.braces(at + 1, scope, owner, quoted)
+        elif opener == "[":
+            after = self.brackets(at + 1, scope, owner, quoted)
+        elif opener == "$":  # the process id: the second `$` opens nothing
+            parts.add("$$")
+            return at + 1
         else:
-            continue
-        if not expands:
-            removed.append(d.body)
-    out, pos = [], 0
-    for s, e in sorted(removed):
-        out.append(cmd[pos:s])
-        pos = e
-    out.append(cmd[pos:])
-    return "".join(out), bodies, values, scripts
+            parts.add("$")
+            return i + 1
+        raw = text[i:after]
+        if NAMED_VALUE.fullmatch(raw):
+            parts.add(raw)
+        else:
+            parts.add_substitution(raw, given)
+        return after
+
+    def backticks(self, i: int, parts: _Parts, owner: Command, quoted: bool) -> int:
+        """Read the script between the backtick at i and the next unescaped one, whatever it holds."""
+        text = self.text
+        if i in self.known:
+            return self.substitution_read(i, parts)
+        close = BACKTICK_BODY.match(self.plain, i + 1).end()
+        if not text.startswith("`", close):
+            raise _Unfollowed
+        body = (QUOTED_BACKTICK_ESCAPE if quoted else BACKTICK_ESCAPE).sub(r"\1", text[i + 1 : close])
+        inner: list[Command] = []
+        self.read(body, inner, self.depth)
+        self.hold(owner, inner)
+        printed = None
+        if quoted:
+            owner.substituted.append(len(owner.words))
+        else:
+            owner.loose = True
+            printed = echoed_words(inner)
+        if printed:
+            parts.add_echo(text[i : close + 1], printed)
+        else:
+            parts.add_substitution(text[i : close + 1])
+        return close + 1
+
+    def hold(self, owner: Command, commands: list[Command]) -> None:
+        """Add the commands of a substitution in the word of the owner that is being read."""
+        for command in commands:
+            command.place = len(owner.words)
+        owner.nested += commands
+
+    def substitution(self, i: int, scope: "_Scope", owner: Command, closer: str, holder: _Holder | None = None) -> int:
+        """Read the script of a substitution up to its closer: its commands come after the owner."""
+        self.deeper()
+        inner = _Scope(self, closer, scope.busy_line(), holder)
+        after = inner.run(i)
+        self.level -= 1
+        self.hold(owner, inner.commands)
+        return after
+
+    def braces(self, i: int, scope: "_Scope", owner: Command, quoted: bool) -> tuple[int, str]:
+        """The offset after the `}` of the `${` whose content starts at i, and what the expansion gives:
+        its word when it has one, as in `${NAME:-word}`. A bare `{` is not counted."""
+        text = self.text
+        if text[i : i + 1] in (" ", "\t", "\n", "|"):
+            # `${ cmd; }` and `${| cmd; }` run a script since bash 5.3
+            owner.loose = True
+            return self.substitution(i + 1, scope, owner, "}"), UNKNOWN_PART
+        self.deeper()
+        content = _Parts()
+        while i < self.end:
+            run = BRACE_RUN.match(text, i)
+            if run:
+                content.add(run[0] if quoted else BLANK_RUN.sub(SPLIT, run[0]))
+                i = run.end()
+            elif text[i] == "}":
+                self.level -= 1
+                given = "".join(content.given)
+                word = WORD_GIVEN.match(given)
+                return i + 1, given[word.end() :] if word else f"${{{given}}}"
+            elif quoted and (text[i] == "'" or text.startswith("$'", i)):
+                # the pair hides a `}`, and a substitution inside it runs all the same
+                start, close = self.apostrophes(i)
+                # with a `}` and a double quote in the pair, sh may take each quote for a letter, and run
+                # what is between
+                brace = text.find("}", start, close)
+                if brace >= 0 and text.find('"', brace, close) >= 0:
+                    raise _Unfollowed
+                content.add(with_spans(text, self.expansions(start, close, scope, owner), start, close))
+                i = close + 1
+            elif quoted and text[i] == "$":
+                i = self.dollar(i, content, scope, owner, quoted=True)
+            elif quoted and text[i] == "`":
+                i = self.backticks(i, content, owner, quoted=True)
+            else:
+                after = None if quoted and text[i] in "<>" else self.piece(i, content, scope, owner)
+                if after is None:
+                    content.add(text[i])
+                i = after or i + 1
+        raise _Unfollowed
+
+    def apostrophes(self, i: int) -> tuple[int, int]:
+        """Where the text between the single quotes at i starts and ends. After a `$` an escaped quote does
+        not end it."""
+        pair = SINGLE_QUOTED.match(self.plain, i) if self.text[i] == "'" else ANSI_QUOTED.match(self.plain, i + 1)
+        if not pair:
+            raise _Unfollowed
+        return pair.span(1)
+
+    def brackets(self, i: int, scope: "_Scope", owner: Command, quoted: bool) -> int:
+        """The offset after the `]` of the `$[` whose content starts at i. Quotes hide a bracket, and no
+        substitution. A shell that does not know the form ends a command at an operator there, and between
+        double quotes it takes the next one for the end of the string: such a text is not followed."""
+        text, opened, unused = self.text, 1, _Parts()
+        begun, spans = i, []
+        self.deeper()
+        while i < self.end:
+            run = BRACKET_RUN.match(text, i)
+            if run:
+                i = run.end()
+            elif text[i] in "[]":
+                opened += 1 if text[i] == "[" else -1
+                i += 1
+                if not opened:
+                    self.level -= 1
+                    rest = with_spans(text, spans, begun, i - 1)
+                    if not quoted and any(end in rest for end in ";&|\n"):
+                        owner.nested += flat_commands(rest)
+                    return i
+            elif text[i] == "\\":
+                i += 2
+            elif text[i] == '"':
+                if quoted and not self.is_body:
+                    raise _Unfollowed
+                i = self.double_quotes(i + 1, unused, scope, owner)
+            elif text[i] == "'" or text.startswith("$'", i):
+                start, close = self.apostrophes(i)
+                if quoted and not self.is_body and text.find('"', start, close) >= 0:
+                    raise _Unfollowed
+                self.expansions(start, close, scope, owner)
+                i = close + 1
+            else:
+                at = i
+                i = (
+                    self.dollar(i, unused, scope, owner, quoted=True) if text[i] == "$"
+                    else self.backticks(i, unused, owner, quoted=True)
+                )
+                spans.append((at, i, FLAT_PART))
+        raise _Unfollowed
+
+    def pattern_group(self, i: int, scope: "_Scope", owner: Command) -> tuple[int, list[str]]:
+        """The offset after the `)` of an extended pattern such as `!(a|b)`, whose content starts at i, and
+        its alternatives, with those of a pattern inside it."""
+        self.deeper()
+        content, alternatives = _Parts(), []
+        while i < self.end:
+            run = PLAIN_RUN.match(self.text, i)
+            if run:
+                content.add(run[0])
+                i = run.end()
+            elif self.text[i] in "|)":
+                forms = ["".join(content.given), "".join(content.without_optional())]
+                if tail := content.tail():
+                    forms.append(tail)
+                alternatives += [form.replace(SPLIT, " ") for form in dict.fromkeys(forms)]
+                content = _Parts()
+                i += 1
+                if self.text[i - 1] == ")":
+                    self.level -= 1
+                    return i, alternatives
+            elif self.text[i] == "(":
+                letter = self.text[i - 1] if self.text[i - 1] in EXTENDED_PATTERN else ""
+                begun = i
+                i, inner = self.pattern_group(i + 1, scope, owner)
+                content.add_pattern(self.text[begun:i], letter, inner)
+                alternatives += inner if letter != "!" else []
+            else:
+                after = self.piece(i, content, scope, owner)
+                if after is None:
+                    content.add(self.text[i])
+                i = after or i + 1
+        raise _Unfollowed
+
+    def expansions(self, i: int, stop: int, scope: "_Scope", owner: Command) -> list[tuple[int, int, str]]:
+        """Read the substitutions between i and stop, where quotes and `#` stop none of them, and return
+        where they stand, for with_spans. One that goes on after stop is not followed: what is there would
+        be read twice, and so once more for each one around it."""
+        read, unused = [], _Parts()
+        while found := EXPANSION.search(self.text, i, stop):
+            at = found.start()
+            if found[0] == "\\":
+                i = at + 2
+            elif found[0] == "$":
+                i = self.dollar(at, unused, scope, owner, quoted=True)
+            else:
+                i = self.backticks(at, unused, owner, quoted=False)
+            if found[0] == "\\":
+                continue
+            if i > stop:
+                raise _Unfollowed
+            read.append((at, i, UNKNOWN_PART))
+        return read
+
+    def calculation(self, i: int, stop: int, scope: "_Scope", owner: Command, ends: str = ";\n") -> None:
+        """Read what stands between `((` and `))`. A comment or a quote may have misled arithmetic_end:
+        where one of ends could end a command, the text is read flat as well. The words of real
+        arithmetic name no command that a rule judges."""
+        spans = [(start, end, FLAT_PART) for start, end, _ in self.expansions(i, stop, scope, owner)]
+        rest = with_spans(self.text, spans, i, stop)
+        if any(end in rest for end in ends):
+            owner.nested += flat_commands(rest)
+
+    def arithmetic_end(self, i: int) -> int | None:
+        """The offset after the `))` when the `((` at i is arithmetic: the `)` that closes the second
+        parenthesis is followed by another. None for anything else, such as nested subshells."""
+        text = self.text
+        if not text.startswith("((", i):
+            return None
+        close = self.matching(i + 1)
+        return close + 2 if close is not None and text.startswith(")", close + 1) else None
+
+    def matching(self, i: int) -> int | None:
+        """The offset of the closer of the `(` or `[` at i, outside quotes, or None. Each one met on the
+        way is remembered, so that `((((` is not searched once for each."""
+        if i not in self.closers:
+            # a quote in a comment misleads the search, and may hide the openers after it from the next
+            if self.searched > SEARCHES * self.end:
+                raise _Unfollowed
+            opener = self.text[i]
+            closer = BRACKETS[opener]
+            opened: list[int] = []
+            at = i
+            while at < self.end:
+                piece = NESTED_PIECE[opener].match(self.plain, at)
+                if piece[0] == opener:
+                    opened.append(at)
+                    self.closers[at] = None
+                elif piece[0] == closer:
+                    self.closers[opened.pop()] = at
+                    if not opened:
+                        break
+                at = piece.end()
+            self.searched += at - i
+        return self.closers[i]
+
+    # ---- what the walk leaves to do, once every pipeline is known
+    def read(
+        self, text: str, out: list[Command], depth: int, known: dict[int, tuple[int, str]] | None = None
+    ) -> None:
+        """Read a script inside this text and add its commands to out."""
+        inner = _read(text, depth, self.level + 1, self.spent, known or {})
+        out += inner.commands
+        self.reread += inner.reread
+        self.whole += inner.whole
+        words_given = with_words_given(text, known) if known else None
+        if words_given:
+            # the shell around it gives the word of `${NAME:-word}` before the script is read, and an
+            # operator in that word ends a command of the script
+            again = _read(words_given[0], depth, self.level + 1, self.spent, words_given[1])
+            listed = _Listed()
+            listed.unseen(inner.commands + inner.reread)
+            out += listed.unseen(again.commands)
+            self.reread += listed.unseen(again.reread)
+            self.whole += again.whole
+
+    def finish(self, commands: list[Command], out: list[Command]) -> None:
+        """Add each command to out, then the scripts it runs, then its substitutions."""
+        for command in commands:
+            if command.finished:
+                out.append(command)
+                # the text around it tells only now that its output is a script
+                if command.yields and not command.fed and self.depth < SCRIPT_DEPTH:
+                    for doc in command.docs:
+                        self.heredoc_script(command, doc, out)
+                continue
+            command.finished = True
+            self.prepare(command)
+            self.mark_yielding(command)
+            scripts: list[Command] = []
+            for doc in command.docs:
+                self.heredoc(command, doc, scripts)
+            if command.words or command.body:
+                out.append(command)
+            out += command.scripts
+            out += scripts
+            self.finish(command.nested, out)
+
+    def prepare(self, command: Command) -> None:
+        """Find where the command begins and read the script of its `bash -c` or `eval`, once."""
+        if command.scripts is not None:
+            return
+        command.scripts = []
+        if not command.header:
+            command.start = wrapper_end(command.words)
+            self.inner_script(command.words[command.start :], command.scripts)
+
+    def inner_script(self, toks: list[str], out: list[Command]) -> None:
+        """Read the script of `bash -c` or of `eval`."""
+        head = Path(toks[0]).name if toks else ""
+        if self.depth >= SCRIPT_DEPTH:
+            return
+        if head in SHELLS:
+            found, place = shell_options(toks)
+            if found and place is not None:
+                script = toks[place]
+                self.read(script_form(script), out, self.depth + 1, spans_read(script))
+        elif head == "eval":
+            args = own_arguments(toks)
+            if args[:1] == ["--"]:
+                args = args[1:]
+            known, at = {}, 0
+            for arg in args:
+                known |= spans_read(arg, at)
+                at += len(script_form(arg)) + 1
+            self.read(" ".join(script_form(a) for a in args), out, self.depth + 1, known)
+
+    # ---- where a script comes from, when no word holds it
+    def takes_script(self, command: Command) -> bool:
+        """True when the input of the command runs as a script: a shell that no option gives one, also
+        behind the words of another command, in a `>( )`, in the compound that the command ends, or in
+        the script that the command gives to a shell or to eval."""
+        if command.takes is None:
+            command.takes = False
+            self.prepare(command)
+            command.takes = not command.header and (
+                starts_shell(command)
+                or any(self.hands_on(c, self.takes_script) for c in command.within)
+                or any(self.hands_on(c, self.takes_script) for c in command.outputs)
+                or any(self.hands_on(c, self.takes_script) or runs_unknown(c) for c in self.option_script(command))
+            )
+        return command.takes
+
+    def option_script(self, command: Command) -> list[Command]:
+        """The commands of the script that an option gives to the shell of the command. inner_script reads
+        only that of a shell which is the command itself, by a name in SHELLS, and those are judged. What
+        is read here only tells whether they run the input."""
+        if command.scripts or self.depth >= SCRIPT_DEPTH:
+            return command.scripts or []
+        words, shell = command.words, shell_place(command.words, command.start)
+        found, place = shell_options(words[shell:]) if shell is not None else (False, None)
+        if not found or place is None:
+            return []
+        script = words[shell + place]
+        read = _read(script_form(script), self.depth + 1, self.level + 1, self.spent, spans_read(script))
+        self.asked.append(read.commands)
+        return read.commands
+
+    def hands_on(self, command: Command, runs: Callable[[Command], bool]) -> bool:
+        """True when runs holds for a command of a compound or of a pipe, or for one in a substitution of
+        it: that one reads the same input, unless it has another."""
+        key = (id(command), runs)
+        if key not in self.handed:
+            self.handed[key] = runs(command) or any(
+                self.hands_on(c, runs) for c in command.nested if not (c.docs or other_input(c.words, inherited=True))
+            )
+        return self.handed[key]
+
+    def runs_input(self, stage: Command) -> bool:
+        """True for a command that reads a pipe and runs what it reads."""
+        return self.hands_on(stage, self.runs_pipe)
+
+    def runs_pipe(self, stage: Command) -> bool:
+        """The same as takes_script for a command that reads a pipe, which `source /dev/stdin` runs too."""
+        return self.takes_script(stage) or (not stage.header and sources_input(stage.words[stage.start :]))
+
+    def input_runs(self, command: Command) -> bool:
+        """True for an `exec` that only redirects, in a text where some command runs its input: that input
+        may be the one which the `exec` opens."""
+        if command.opens is None:
+            command.opens = only_redirects(command)
+        if not command.opens:
+            return False
+        if self.runs is None:
+            self.runs = False
+            commands = list(self.listed)
+            while commands and not self.runs:
+                one = commands.pop()
+                self.runs = self.runs_input(one)
+                commands += one.nested
+        return self.runs
+
+    def mark_yielding(self, command: Command) -> None:
+        """Mark the commands in the substitutions of this one whose output runs as a script: they stand
+        where a shell, `eval`, `source` or `.` takes its script from, in a word or in the file that is
+        its input."""
+        if not command.nested or command.header:
+            return
+        places: set[int] = set()
+        yields = command.yields or self.downstream(command, self.runs_input) is not None
+        if not yields:
+            words, start = command.words, command.start
+            toks = words[start:]
+            shell = shell_place(words, start)
+            if shell is not None:
+                places.add(shell + (shell_options(words[shell:])[1] or 0))
+                places.update(k for k in range(shell + 1, len(words)) if words[k - 1] in STARTUP_OPTIONS)
+            if toks:
+                places.update(k for k in range(start) if STARTUP_ASSIGNMENT.match(words[k]))
+            if toks[:1] == ["eval"]:
+                places.update(start + k for k in own_places(toks))
+            elif toks and toks[0] in SOURCES:
+                places.update(start + k for k in own_places(toks)[:1])
+            if self.takes_script(command) or sources_input(toks) or self.input_runs(command):
+                places.update(k for k in range(1, len(words)) if words[k - 1] in ("<", "<<<"))
+        for inner in command.nested:
+            inner.yields = inner.yields or yields or inner.place in places
+
+    def heredoc(self, command: Command, doc: _Heredoc, scripts: list[Command]) -> None:
+        """Classify a heredoc body once: text that nothing runs, a script, or data for a program."""
+        body = doc.body
+        expands = not doc.quoted and ("$" in body or "`" in body)
+        argument = False
+        pipeline = self.classify(command)
+        if pipeline.targets is not None:
+            self.bodies.append((pipeline.targets, body))
+            # the first of its readers takes the body; the ones after it read what that one writes
+            first = bisect.bisect_left(pipeline.readers, command.stage, key=lambda reader: reader.stage)
+            for reader in pipeline.readers[first : first + 1]:
+                # an expanding body stays among the words of the command it is attached to
+                if not expands or reader is not command:
+                    reader.message += body
+            if not expands:
+                return
+        else:
+            if pipeline.written:  # inside a compound the words are judged, and what goes to a file as well
+                self.bodies.append((pipeline.written, body))
+            use = self.argument_use(command)
+            if use in ("other", "argument") and self.outer:
+                self.values.append(body.rstrip("\n"))
+            if use in ("message", "argument") and not expands:
+                return
+            argument = use is not None
+            sender = self.downstream(command, _sends)
+            if sender:
+                sender.message += body
+        fed = (
+            command.yields or self.takes_script(command) or self.downstream(command, self.runs_input) is not None
+            or self.input_runs(command)
+        )
+        known: dict[int, tuple[int, str]] = {}
+        if fed and self.depth < SCRIPT_DEPTH:
+            self.heredoc_script(command, doc, scripts)
+            if command.keeps is None:
+                head = command.words[command.start : command.start + 1]
+                command.keeps = command.opens or (
+                    bool(head) and not (command.within or names_shell(head[0]) or Path(head[0]).name in TEXT_SINKS)
+                )
+            if not command.keeps:
+                return
+        elif not doc.quoted:
+            body, known = self.expanded_body(command, doc)
+        # the words of a substitution are those of its commands
+        body = with_spans(
+            body,
+            [(start, end, UNKNOWN_PART) for start, (end, _) in known.items() if body.startswith(("$(", "`"), start)],
+        )
+        # as an argument the body is one word, unless a double quote in it ends that word
+        command.body += data_words(f'"{body}"' if argument else body)
+
+    def heredoc_script(self, command: Command, doc: _Heredoc, scripts: list[Command]) -> None:
+        """Read the body of a heredoc as a script."""
+        command.fed = True
+        body, known = (doc.body, {}) if doc.quoted else self.expanded_body(command, doc)
+        self.read(body, scripts, self.depth + 1, known)
+
+    def expanded_body(self, command: Command, doc: _Heredoc) -> tuple[str, dict[int, tuple[int, str]]]:
+        """What the shell gives a program of an unquoted body: its substitutions run, and are left as
+        written, and its backslashes are dropped. With where those stand. Made once: a body that is read
+        as data, and then as a script, would be read twice for each heredoc around it."""
+        if doc.expanded is None:
+            expands = "$" in doc.body or "`" in doc.body
+            doc.expanded = unescaped_body(doc.body, self.body_expansions(doc.body, command) if expands else [])
+        return doc.expanded
+
+    def downstream(self, command: Command, wanted: Callable[[Command], bool]) -> Command | None:
+        """The first command that the output of this one reaches through pipes and for which wanted holds.
+        A command with a heredoc of its own reads that instead. The answer is remembered for each one met
+        on the way, so that a long pipeline is not walked once for each body."""
+        met: list[tuple[int, Callable[[Command], bool]]] = []
+        found = None
+        while target := command.pipe_to or command.into:
+            key = (id(target), wanted)
+            if key in self.reached:
+                found = self.reached[key]
+                break
+            stages = [command.pipe_to] if command.pipe_to else command.into
+            if command.pipe_to and command.pipe_to.docs:
+                break
+            met.append(key)
+            found = next((c for c in stages if not c.docs and wanted(c)), None)
+            if found:
+                break
+            command = stages[-1]  # each command of a compound writes to what follows the compound
+        self.reached.update(dict.fromkeys(met, found))
+        return found
+
+    def classify(self, command: Command) -> _Pipeline:
+        """The pipeline of the command, with the files it writes when each of its stages shows its input,
+        writes it or takes it as a message. A body it reads is text at the top level only."""
+        pipeline = command.pipeline
+        if pipeline.known:
+            return pipeline
+        pipeline.known = True
+        if not (command.direct and pipeline.plain):
+            return pipeline
+        targets, readers = [], []
+        for stage in pipeline.stages:
+            words = own_words(stage.words)
+            if not words or stage.loose:
+                return pipeline
+            if Path(words[0]).name not in TEXT_SINKS:
+                if not _stdin_message(stage.words[: wrapper_end(stage.words)], words):
+                    return pipeline
+                readers.append(stage)
+            targets += [path_form(words[k + 1]) for k in range(len(words) - 1) if words[k] in REDIRECTS]
+            if Path(words[0]).name == "tee":
+                targets += [
+                    path_form(w) for k, w in enumerate(words[1:], 1)
+                    if not w.startswith("-") and w not in REDIRECTS and words[k - 1] not in REDIRECTS
+                ]
+        pipeline.written = targets
+        if command.top:
+            pipeline.targets, pipeline.readers = targets, readers
+        return pipeline
+
+    def argument_use(self, command: Command) -> str | None:
+        """How the outer command uses the `"$(cat <<EOF ...)"` that command, its `cat`, is in.
+
+        "message" when it is the value of a git or gh message option (`-m`, `--body`), "argument" for
+        any other argument after the subcommand of such a command (`-F` names a file), "other" when
+        the outer command is something else or not at the top level, or the substitution comes before
+        the subcommand, where it may run (`git -c core.editor=...`), None when command is not in that
+        form.
+        """
+        if command.holder is None or command.words != ["cat"] or not _alone(command):
+            return None
+        holder, outer = command.holder, command.holder.command
+        if not outer.top:
+            return "other"
+        first = self.message_place(outer)
+        if first is None:
+            return "other"
+        prev = outer.words[holder.index - 1] if holder.index > first else ""
+        message = _message_option(holder.prefix(), prev, Path(outer.words[outer.start]).name == "git")
+        return "message" if message else "argument"
+
+    def message_place(self, outer: Command) -> int | None:
+        """Where the arguments begin of a git or gh command that takes message text, or None when it is
+        none or something in front of them may run a substitution. Found once for all its words."""
+        if id(outer) not in self.messages:
+            args = _message_args(outer.words[outer.start :])
+            first = None if args is None or outer.loose or not _alone(outer) else len(outer.words) - len(args)
+            if first is not None and outer.substituted and outer.substituted[0] < first:
+                first = None
+            self.messages[id(outer)] = first
+        return self.messages[id(outer)]
+
+    def body_expansions(self, body: str, command: Command) -> list[tuple[int, int, str]]:
+        """The shell expands an unquoted body before the program reads it: its substitutions run.
+        Return where they stand in the body, and what each gives."""
+        inner = _Reader(body, self.depth, self.level, self.spent, {})
+        inner.is_body = True
+        read: list[tuple[int, int, str]] = []
+        holder = Command(header=True)
+        scope = _Scope(inner, None, blocked=False)
+        i = 0
+        try:
+            while found := EXPANSION.search(body, i):
+                i = found.start()
+                if found[0] == "\\":
+                    i += 2
+                    continue
+                inner.cut, start, parts = _Cut(i), i, _Parts()
+                if found[0] == "$":
+                    i = inner.dollar(i, parts, scope, holder, quoted=True)
+                else:
+                    i = inner.backticks(i, parts, holder, quoted=False)
+                if parts.read:
+                    read.append((start, i, parts.read[0][2]))
+        except _Unfollowed:
+            holder.nested += flat_commands(body[inner.cut.at :])
+        inner.finish(holder.nested, command.nested)
+        self.reread += inner.reread
+        self.whole += inner.whole
+        return read
 
 
-def segments(cmd, depth=0, marked=False):
-    """Split a shell command line into simple commands; expand sh -c and pipes-into-shell.
-    With marked, the words carry the marks of redirect_words, which only the removal check reads."""
-    out = []
-    cur = []
-    prev_op = ""
-    words, marked = redirect_words(cmd) if marked else (tokenize(cmd), False)
-    for tok in words:
-        if tok in OPERATORS:
-            if cur:
-                out.append((prev_op, cur))
-            cur = []
-            prev_op = tok
-            continue
-        cur.append(tok)
-    if cur:
-        out.append((prev_op, cur))
-    expanded = []
-    for op, toks in out:
-        toks = strip_wrappers(toks)
-        expanded.append((op, toks))
-        if depth < 3 and toks and Path(toks[0]).name in SHELLS | {"eval"}:
-            for i, t in enumerate(toks[1:], 1):
-                if t == "-c" and i + 1 < len(toks):
-                    expanded.extend(segments(toks[i + 1], depth + 1, marked))
+class _Scope:
+    """The commands of one script: a whole text, or a substitution up to its closer."""
+
+    def __init__(self, reader: _Reader, closer: str | None, blocked: bool, holder: _Holder | None = None) -> None:
+        self.reader = reader
+        self.text = reader.text
+        self.closer = closer
+        self.blocked = blocked  # a heredoc written before this script still waits for its body
+        self.holder = holder
+        self.commands: list[Command] = []
+        self.stack: list[_Compound] = []
+        self.open_parens = 0
+        self.pending: list[_Heredoc] = []
+        self.ended: int | None = None  # the first command of the compound just closed
+        self.feeds: tuple[int, int] | None = None  # the commands whose output goes to the next one
+        self.begin(0)
+
+    def begin(self, i: int, op: str = "") -> None:
+        """Start a command at i."""
+        around = self.stack[-1].piped if self.stack else False
+        self.cur = Command(op=op, piped=op == "|" or around)
+        self.may_start = True  # a reserved word counts here
+        self.closed = False  # after the end of a compound: only redirections belong to it
+        self.timed = False  # only `time` and its options are written so far
+        self.operand = False  # the next word belongs to a redirection
+        self.first = False  # the only word so far may be the name of a function
+        self.marked = False
+        self.assigning = True  # every word so far is an assignment
+        self.stage = len(self.commands)
+        if op not in PIPES:
+            self.pipeline, self.feeds = _Pipeline(), None
+        if self.closer is None and not self.open_parens:
+            self.reader.cut = _Cut(i, len(self.commands), op, self.cur.piped, self.pipeline, self.feeds)
+
+    def finish_command(self) -> None:
+        cur = self.cur
+        if not (cur.words or cur.docs or cur.nested):
+            return
+        if self.marked:
+            settle_marks(cur.words)
+        cur.direct = self.reader.outer and self.closer is None
+        cur.top = cur.direct and not self.stack
+        cur.pipeline = self.pipeline
+        cur.stage = len(self.pipeline.stages)
+        cur.holder = None if self.stack else self.holder
+        self.pipeline.stages.append(cur)
+        self.commands.append(cur)
+        if self.feeds and not self.closed:
+            for command in self.commands[slice(*self.feeds)]:
+                command.pipe_to = command.pipe_to or cur
+            self.feeds = None
+        self.cur = Command()
+
+    def busy_line(self) -> bool:
+        return self.blocked or bool(self.pending)
+
+    def give_up(self) -> NoReturn:
+        """A heredoc that cannot be read: the flat reading takes the command that holds it too."""
+        if self.closer is None and self.pending:
+            self.reader.cut = self.pending[0].cut
+        raise _Unfollowed
+
+    def run(self, i: int) -> int:
+        """Read commands from i up to the closer, and return the offset after it."""
+        text, end = self.text, self.reader.end
+        self.begin(i)
+        while True:
+            i = BLANKS.match(text, i).end()
+            if i >= end:
+                if self.closer or self.open_parens or self.pending or any(c.kind == "case" for c in self.stack):
+                    self.give_up()
+                self.finish_command()
+                return end
+            ch = text[i]
+            if ch == "#":
+                i = self.comment(i)
+            elif ch == "\n":
+                i = self.newline(i)
+            elif ch == "(":
+                i = self.open_paren(i)
+            elif ch == ")":
+                if not self.leave("("):
+                    if self.closer != ")" or self.pending:
+                        self.give_up()
+                    self.finish_command()
+                    return i + 1
+                i += 1
+            elif self.reader.at_word(i):
+                if ch == "}" and self.closer == "}" and not self.stack and (self.may_start or self.closed):
+                    if self.pending:
+                        self.give_up()
+                    self.finish_command()
+                    return i + 1
+                i = self.word(i)
+            elif ch in "<>" or text.startswith("&>", i):
+                i = self.redirection(i)
+            else:
+                i = self.operator(i)
+
+    # ---- the ends of a command
+    def comment(self, i: int) -> int:
+        close = self.reader.plain.find("\n", i)
+        close = self.reader.end if close < 0 else close
+        self.reader.comments.append((i, close))
+        return close
+
+    def newline(self, i: int) -> int:
+        cur = self.cur
+        empty = not (self.closed or cur.words or cur.docs or cur.nested)
+        goes_on = empty and cur.op in CONTINUING
+        op = cur.op if empty else ";"
+        if not goes_on:
+            self.finish_command()
+        if self.pending:
+            i = self.read_bodies(i)
+        elif self.blocked:
+            self.give_up()
+        else:
+            i += 1
+        if not goes_on:
+            self.begin(i, op)
+        return i
+
+    def operator(self, i: int) -> int:
+        found = CONTROL_OPERATOR.match(self.text, i)
+        op = found[0]
+        self.finish_command()
+        if op in (";;", ";&", ";;&"):
+            if self.pop_to(("case",)):
+                return self.patterns(found.end())
+            op = ";"
+        self.feeds = (self.stage, len(self.commands)) if op in PIPES else None
+        self.begin(found.end(), op)
+        return found.end()
+
+    # ---- compounds
+    def enter(self, kind: str, i: int) -> None:
+        """Open a compound command: its commands read the pipe that it reads."""
+        self.reader.deeper()
+        self.pipeline.plain = False
+        self.stack.append(_Compound(kind, self.stage, self.cur.piped, self.pipeline, self.feeds))
+        self.feeds = None
+        self.open_parens += kind == "("
+        self.begin(i)
+
+    def pop_to(self, kinds: tuple[str, ...]) -> bool:
+        """Drop what is open inside the innermost compound of one of kinds, in the same parentheses."""
+        for at in range(len(self.stack) - 1, -1, -1):
+            if self.stack[at].kind in kinds:
+                self.reader.level -= len(self.stack) - at - 1
+                del self.stack[at + 1 :]
+                return True
+            if self.stack[at].kind == "(":
+                return False
+        return False
+
+    def leave(self, *kinds: str) -> bool:
+        """Close the innermost compound of one of kinds, if any. What follows is its redirections."""
+        if not self.pop_to(kinds):
+            return False
+        self.finish_command()
+        done = self.stack.pop()
+        self.reader.level -= 1
+        self.open_parens -= done.kind == "("
+        self.pipeline = done.pipeline
+        self.feeds = None
+        if done.feeds:
+            inside = self.commands[done.start :]
+            for command in self.commands[slice(*done.feeds)]:
+                command.into = command.into or inside
+        self.close()
+        self.stage = done.start
+        self.ended = done.start
+        return True
+
+    def close(self) -> None:
+        self.pipeline.plain = False
+        self.cur = Command()
+        self.ended = None
+        self.closed = True
+        self.may_start = self.timed = self.first = self.marked = self.assigning = False
+
+    def open_paren(self, i: int) -> int:
+        empty = EMPTY_PARENS.match(self.text, i)
+        if empty and self.first and len(self.cur.words) == 1:
+            return self.function_body(empty.end())
+        if self.closed or self.operand or (self.cur.words and not self.timed):
+            # after a word this is no shell syntax; what is inside is still judged as commands
+            self.finish_command()
+            self.begin(i)
+        after = self.reader.arithmetic_end(i)
+        if after is not None:
+            return self.arithmetic(i, after)
+        self.enter("(", i + 1)
+        return i + 1
+
+    def arithmetic(self, i: int, after: int, loop: bool = False) -> int:
+        """`(( ))` holds no word, but a substitution in it runs. loop is True after `for`."""
+        header = Command(header=True)
+        self.reader.deeper()
+        read = self.reader.expansions if loop else self.reader.calculation
+        read(i + 2, after - 2, self, header)
+        self.reader.level -= 1
+        self.close_header(header)
+        return after
+
+    def add_header(self, header: Command) -> None:
+        if header.words or header.nested:
+            self.commands.append(header)
+
+    def close_header(self, header: Command) -> None:
+        """The end of `[[ ]]` or `(( ))`: a substitution in it reads the input that a redirection gives it."""
+        self.add_header(header)
+        self.close()
+        self.ended = len(self.commands) - 1 if header.nested else None
+
+    def function_body(self, i: int) -> int:
+        """After the name of a function: its body is judged where it is written, and reads no pipe."""
+        i = self.skip_lines(i)
+        self.cur = Command()
+        self.begin(i)
+        self.cur.piped = False
+        self.pipeline.plain = False
+        return i
+
+    def skip_lines(self, i: int) -> int:
+        """The offset of the next word, past blank lines and comments."""
+        while True:
+            i = BLANKS.match(self.text, i).end()
+            if self.text.startswith("#", i):
+                i = self.comment(i)
+            elif self.text.startswith("\n", i):
+                if self.blocked:
+                    self.give_up()
+                i = self.read_bodies(i) if self.pending else i + 1
+            else:
+                return i
+
+    def reserved(self, word: str, i: int) -> int:
+        """A reserved word that ends at i, where a command may start."""
+        text, reader = self.text, self.reader
+        if word == "time":
+            options = TIME_OPTIONS.match(text, i)
+            self.cur.words += [word, *options[0].split()]
+            self.timed = True
+            return options.end()
+        if self.timed:
+            self.cur.words.clear()
+            self.timed = False
+        around = self.stack[-1].kind if self.stack else ""
+        if word in ("then", "elif", "else", "do"):
+            if word == "do" and around == "for":
+                self.stack[-1].kind = "loop"
+            self.begin(i)
+        elif word == "{" and around == "for":
+            self.stack[-1].kind = "{"
+            self.begin(i)
+        elif word in ("if", "{", "while", "until"):
+            self.enter("loop" if word in ("while", "until") else word, i)
+        elif word in ("fi", "done", "esac", "}"):
+            opened = {"fi": ("if",), "done": ("loop", "for"), "esac": ("case",), "}": ("{",)}[word]
+            if not self.leave(*opened):
+                self.close()
+        elif word in ("for", "select"):
+            return self.loop_header(i)
+        elif word == "case":
+            return self.case_header(i)
+        elif word == "[[":
+            return self.test(i)
+        elif word == "function":
+            _, i, _ = reader.word(BLANKS.match(text, i).end(), self, self.cur)
+            i = BLANKS.match(text, i).end()
+            empty = EMPTY_PARENS.match(text, i)
+            return self.function_body(empty.end() if empty else i)
+        else:  # `!` and coproc: the next word is in command position
+            self.pipeline.plain = False
+            if word == "coproc":
+                name = COPROC_NAME.match(text, i)
+                return name.end() if name else i
+        return i
+
+    def loop_header(self, i: int) -> int:
+        text, reader = self.text, self.reader
+        self.enter("for", i)
+        i = BLANKS.match(text, i).end()
+        if text.startswith("((", i):
+            after = reader.arithmetic_end(i)
+            if after is None:
+                raise _Unfollowed
+            self.arithmetic(i, after, loop=True)
+            self.begin(after)
+            return after
+        header = Command(header=True)
+        if reader.at_word(i):
+            _, i, _ = reader.word(i, self, header)
+        if IN_WORD.match(text, i):
+            i = BLANKS.match(text, self.skip_lines(i) + len("in")).end()
+            while reader.at_word(i) and text[i] != "#":
+                word, i, _ = reader.word(i, self, header)
+                header.words.append(word)
+                i = BLANKS.match(text, i).end()
+        self.add_header(header)
+        self.begin(i)
+        return i
+
+    def case_header(self, i: int) -> int:
+        header = Command(header=True)
+        self.enter("case", i)
+        i = BLANKS.match(self.text, i).end()
+        if not self.reader.at_word(i):
+            raise _Unfollowed
+        word, i, _ = self.reader.word(i, self, header)
+        header.words.append(word)
+        self.add_header(header)
+        if not IN_WORD.match(self.text, i):
+            raise _Unfollowed
+        return self.patterns(self.skip_lines(i) + len("in"))
+
+    def patterns(self, i: int) -> int:
+        """Read the patterns of a clause of `case` up to their `)`, which closes nothing."""
+        i = self.skip_lines(i)
+        self.cur = Command()
+        if ESAC_WORD.match(self.text, i):
+            self.leave("case")
+            return i + len("esac")
+        if self.text.startswith("(", i):
+            i += 1
+        header = Command(header=True)
+        while True:
+            i = BLANKS.match(self.text, i).end()
+            if self.text.startswith(")", i):
+                break
+            if self.text.startswith("|", i):
+                i += 1
+            elif self.reader.at_word(i):
+                word, i, _ = self.reader.word(i, self, header)
+                header.words.append(word)
+            else:
+                raise _Unfollowed
+        self.add_header(header)
+        self.begin(i + 1)
+        return i + 1
+
+    def test(self, i: int) -> int:
+        """`[[ ]]` ends at the word `]]`, whatever its parentheses: a pattern may hold one."""
+        header = Command(header=True)
+        while True:
+            i = self.skip_lines(i)
+            if self.reader.at_word(i):
+                word, i, bare = self.reader.word(i, self, header)
+                if bare and word == "]]":
                     break
-                if toks[0] == "eval":
-                    expanded.extend(segments(" ".join(toks[1:]), depth + 1, marked and plain_targets(toks)))
+                header.words.append(word)
+                if bare and word == "=~":
+                    i = self.regex(self.skip_lines(i), header)
+            elif self.text.startswith(("(", ")", "<", ">", "|", "&&"), i):
+                i += 2 if self.text.startswith("&&", i) else 1
+            else:  # the end of the text, or an operator that no test holds
+                raise _Unfollowed
+        self.close_header(header)
+        return i
+
+    def regex(self, i: int, header: Command) -> int:
+        """Read the operand of `=~` at i. In its groups blanks and operators are text, a `|` ends no word,
+        and a `#` after either starts no comment. The header takes the words between them."""
+        reader, parts, opened, begun = self.reader, _Parts(), 0, i
+        while i < reader.end:
+            run = PLAIN_RUN.match(self.text, i)
+            if run:
+                parts.add(run[0])
+                i = run.end()
+            elif self.text.startswith("\\\n", i):
+                i += 2
+            elif not reader.at_word(i):
+                if not opened and self.text[i] not in "(|":
                     break
-    return expanded
+                opened += {"(": 1, ")": -1}.get(self.text[i], 0)
+                header.words.append(parts.word())
+                parts = _Parts()
+                i += 1
+            else:
+                i = reader.piece(i, parts, self, header)
+        if opened or self.text[begun:i] in ("", "]]"):
+            raise _Unfollowed
+        header.words.append(parts.word())
+        header.words = [word for word in header.words if word]
+        return i
+
+    def array(self, i: int) -> int:
+        """The items of `NAME=( )`, after the parenthesis. The command goes on after them."""
+        header = Command(header=True, items=True)
+        while True:
+            i = self.skip_lines(i)
+            if self.text.startswith(")", i):
+                break
+            if not self.reader.at_word(i):
+                raise _Unfollowed
+            word, i, _ = self.reader.word(i, self, header)
+            header.words.append(word)
+        i += 1
+        self.cur.loose = self.cur.loose or header.loose
+        if header.words or header.nested:
+            self.cur.nested.append(header)
+        if self.reader.at_word(i):
+            glued, i, _ = self.reader.word(i, self, self.cur)
+            self.cur.words[-1] += glued
+        return i
+
+    # ---- the words of a command
+    def word(self, i: int) -> int:
+        text, reader = self.text, self.reader
+        descriptor = DESCRIPTOR.match(text, i)
+        if descriptor and (i == 0 or text[i - 1] in " \t\n"):
+            word = Word(descriptor[0])
+            word.redirect = "fd"
+            self.cur.words.append(word)
+            self.marked = True
+            self.operand = self.may_start = False
+            return i + 1
+        if self.operand:
+            word, i, _ = reader.word(i, self, self.cur)
+            self.cur.words.append(word)
+            self.operand = False
+            return i
+        if self.closed:
+            self.finish_command()
+            self.begin(i)
+        assigned, begun = self.subscripted(i) if self.assigning else None, i
+        if assigned:
+            word, i, bare = text[i:assigned], assigned, True
+            if reader.at_word(i):
+                value, i, _ = reader.word(i, self, self.cur)
+                word += value
+        else:
+            word, i, bare = reader.word(i, self, self.cur, extended=not self.may_start)
+        if self.may_start and bare and word in RESERVED:
+            return self.reserved(word, i)
+        self.cur.words.append(word)
+        self.first = self.may_start and bare
+        self.may_start = self.timed = False
+        # a quote in the name or in front of the `=` makes the word a command name
+        self.assigning = self.assigning and (
+            assigned is not None or SHELL_ASSIGNMENT.match(text[begun:i].replace("\\\n", "")) is not None
+        )
+        if text.startswith("(", i) and SHELL_ASSIGNMENT.fullmatch(word):
+            self.first = False
+            return self.array(i + 1)
+        return i
+
+    def subscripted(self, i: int) -> int | None:
+        """The offset after the `=` when an assignment to an array element, `NAME[expr]=`, starts at i."""
+        name = SUBSCRIPTED.match(self.text, i)
+        close = self.reader.matching(name.end()) if name else None
+        found = SUBSCRIPT_END.match(self.text, close) if close is not None else None
+        if not found:
+            return None
+        # a shell without arrays ends a command at an operator there
+        self.reader.calculation(name.end() + 1, close, self, self.cur, ends=";&|\n")
+        return found.end()
+
+    def redirection(self, i: int) -> int:
+        found = IO_TOKEN.match(self.text, i)
+        self.may_start = self.timed = self.first = False
+        if self.closed and self.ended is not None and not self.cur.within:
+            self.cur.within = self.commands[self.ended :]
+        if found[0] in ("<<", "<<-"):
+            return self.heredoc(found.end(), strip=found[0] == "<<-")
+        word = Word(found[0])
+        word.redirect = "op"
+        self.cur.words.append(word)
+        self.marked = self.operand = True
+        return found.end()
+
+    # ---- heredocs
+    def heredoc(self, i: int, strip: bool) -> int:
+        """Read the delimiter: quotes are removed from it and nothing is expanded."""
+        text = self.text
+        i = BLANKS.match(text, i).end()
+        parts, quoted = _Parts(), False
+        while i < self.reader.end:
+            run = PLAIN_RUN.match(text, i)
+            if run:
+                parts.add(run[0])
+                i = run.end()
+            elif text.startswith("\\\n", i):
+                i += 2
+            elif text[i] in "'\"\\":
+                quoted = True
+                i = self.reader.piece(i, parts, self, self.cur)
+            elif text.startswith("$$", i):
+                parts.add("$$")
+                i += 2
+            elif text[i] == "$" and text[i + 1 : i + 2] not in ("(", "{", "[", "'", '"'):
+                parts.add("$")
+                i += 1
+            elif text[i] in "$`":
+                raise _Unfollowed
+            else:
+                break
+        delimiter = "".join(parts.script)
+        if "\n" in delimiter or not (delimiter or quoted):
+            raise _Unfollowed
+        doc = _Heredoc(delimiter, quoted, strip, self.reader.cut)
+        self.cur.docs.append(doc)
+        self.pending.append(doc)
+        return i
+
+    def read_bodies(self, i: int) -> int:
+        """Read the bodies that wait for the newline at i, and return where the commands go on."""
+        text, plain, end = self.text, self.reader.plain, self.reader.end
+        for n, doc in enumerate(self.pending, 1):
+            at = i + 1
+            held = ""  # lines that a backslash joins to the next one
+            first = at  # where the joined line starts
+            body: list[str] = []
+            while True:
+                if at > end:
+                    self.give_up()
+                close = plain.find("\n", at)
+                close = end if close < 0 else close
+                line = plain[at:close]
+                if not doc.quoted and (len(line) - len(line.rstrip("\\"))) % 2 and close < end:
+                    held += line[:-1]
+                    at = close + 1
+                    continue
+                whole = held + line
+                if doc.strip:
+                    whole = whole.lstrip("\t")
+                if whole == doc.delimiter:
+                    i = close
+                    break
+                if self.closer and whole.startswith(doc.delimiter):
+                    # `EOF)` ends the body of a heredoc inside `$( )`, and `EOF}` inside `${ }`; of any
+                    # other line that starts with the word, bash versions disagree
+                    if held or n < len(self.pending) or whole[len(doc.delimiter)] != self.closer:
+                        self.give_up()
+                    doc.body = "".join(body)
+                    self.pending.clear()
+                    return at + len(line) - len(whole) + len(doc.delimiter)
+                if close == end:
+                    self.give_up()
+                joined = text[first : close + 1]
+                # the program reads the line without the tabs, and so may a heredoc inside the body
+                body.append(joined.lstrip("\t") if doc.strip else joined)
+                held, at = "", close + 1
+                first = at
+            doc.body = "".join(body)
+        self.pending.clear()
+        return min(i + 1, end)
 
 
-def strip_wrappers(toks):
+def unescaped_body(body: str, read: list[tuple[int, int, str]]) -> tuple[str, dict[int, tuple[int, str]]]:
+    """The text a program reads from an unquoted heredoc body, its substitutions left as written, and
+    where these stand in it."""
+    out, known, at, length = [], {}, 0, 0
+    for start, end, given in [*read, (len(body), len(body), "")]:
+        plain = BODY_ESCAPE.sub(lambda m: m[1] or "", body[at:start])
+        length += len(plain)
+        if end > start:
+            known[length] = (length + end - start, given)
+        out += [plain, body[start:end]]
+        length += end - start
+        at = end
+    return "".join(out), known
+
+
+def with_words_given(
+    text: str, known: dict[int, tuple[int, str]]
+) -> tuple[str, dict[int, tuple[int, str]]] | None:
+    """The script with the word of each `${NAME:-word}` in the place of the expansion, and where the other
+    substitutions then stand in it. None when no such word holds a blank or an operator: one that is a
+    single word starts no command."""
+    out, kept, at, length, changed = [], {}, 0, 0, False
+    for start in sorted(known):
+        end, given = known[start]
+        if GIVING_EXPANSION.match(text, start, end):
+            other = given.replace(SPLIT, " ")
+            changed = changed or any(ch in METACHARACTERS for ch in other.replace(UNKNOWN_PART, ""))
+        else:
+            other = text[start:end]
+            kept[length + start - at] = (length + start - at + len(other), given)
+        out += [text[at:start], other]
+        length += start - at + len(other)
+        at = end
+    return ("".join(out) + text[at:], kept) if changed else None
+
+
+def settle_marks(words: list[str]) -> None:
+    """Drop every mark of a command where a word after an operator starts with a dash. The removal
+    check skips such a word as an option; here it is a file, or `>&-` with an argument glued to it,
+    and neither would be judged."""
+    marked = [w for w in words if isinstance(w, Word) and w.redirect]
+    if any(
+        getattr(before, "redirect", None) == "op"
+        and after.startswith("-")
+        and not (after == "-" and before in IO_DUPLICATORS)
+        for before, after in zip(words, words[1:])
+    ):
+        for word in marked:
+            word.redirect = None
+
+
+def _alone(command: Command) -> bool:
+    return command.pipeline.plain and len(command.pipeline.stages) == 1
+
+
+def file_names(word: str) -> list[str]:
+    """The names of the file that a word leads to: those that a default gives, else its own. A slash
+    inside `${NAME##*/}` is no part of the path."""
+    return [
+        form if form.startswith("${") and form.endswith("}") else form.rsplit("/", 1)[-1]
+        for form in getattr(word, "given", ()) or (path_form(word),)
+    ]
+
+
+def names_shell(word: str) -> bool:
+    return word in SHELL_VARIABLES or any(SCRIPT_SHELL.fullmatch(name) for name in file_names(word))
+
+
+def may_name_shell(toks: list[str]) -> bool:
+    """True when a variable or a substitution gives the name of the command and its words fit a shell that
+    reads a script: `$sh -s`, but not `$KUBECTL apply`, which would run a file of that name."""
+    if not any(name.startswith("$") for name in file_names(toks[0])):
+        return False
+    found, place = shell_options(toks)
+    return found or input_is_script(toks, place)
+
+
+def input_is_script(toks: list[str], place: int | None) -> bool:
+    """True for a shell that runs its input, or a substitution in the place of a file. No option gives it
+    a script, and the file that it is to run stands at place."""
+    return (
+        place is None
+        or any(SHELL_INPUT_OPTION.fullmatch(word) for word in toks[1:place])
+        or toks[place].startswith(PROCESS_SUBSTITUTIONS)
+        or toks[place] == "/dev/stdin"
+        or DESCRIPTOR_FILE.fullmatch(toks[place]) is not None
+    )
+
+
+def shell_place(words: list[str], start: int) -> int | None:
+    """Where the name of the shell stands that the command begun at start may run: it is the command, or
+    a word of one that may start another, as in `nice -n 5 bash` or `ssh host bash`, or its name is not
+    known. An unknown name is looked for in the place of the command only, which a wrapper may have
+    given one value more, as in `nice -n 5 $sh`: any other word that a variable gives may be a file."""
+    if start >= len(words) or names_shell(words[start]):
+        return start if start < len(words) else None
+    if Path(words[start]).name in STARTS_NO_SHELL:
+        return None
+    place = next((start + k for k in own_places(words[start:]) if names_shell(words[start + k])), None)
+    if place is not None:
+        return place
+    places = [start, start + 1] if start and words[start - 1].startswith("-") else [start]
+    return next((k for k in places if k < len(words) and may_name_shell(words[k:])), None)
+
+
+def starts_shell(command: Command) -> bool:
+    """True for a shell that no option gives a script: it reads one from its input. So does `source` or
+    `.` when its file is a substitution, which reads the same input, or an open descriptor."""
+    words, start = command.words, command.start
+    if start >= len(words):
+        return any(Path(w).name in ("sudo", "doas") for w in words) and not ROOT_SHELL_OPTIONS.isdisjoint(words)
+    shell = shell_place(words, start)
+    if shell is not None and not shell_options(words[shell:])[0]:
+        return True
+    return words[start] in SOURCES and any(
+        spans_read(w) or DESCRIPTOR_FILE.fullmatch(w) for w in own_arguments(words[start:])[:1]
+    )
+
+
+def sources_input(toks: list[str]) -> bool:
+    return bool(toks) and toks[0] in SOURCES and own_arguments(toks)[:1] == ["/dev/stdin"]
+
+
+def only_redirects(command: Command) -> bool:
+    """True for an `exec` without a command: its redirections stay open for the commands after it."""
+    words = command.words
+    if command.header or "exec" not in words[: command.start]:
+        return False
+    return all(LONG_DESCRIPTOR.fullmatch(word) for word in own_arguments(words[words.index("exec") :]))
+
+
+def reads_pipe(command: Command, toks: list[str]) -> bool:
+    """True when a shell in a compound that reads a pipe takes its script from there: no option and no file
+    gives it one, and no redirection of its own gives it another input."""
+    found, place = shell_options(toks)
+    return not (found or command.docs or other_input(toks)) and input_is_script(toks, place)
+
+
+def other_input(toks: list[str], inherited: bool = False) -> bool:
+    """True when a redirection of the command gives it another input than the one around it. inherited
+    leaves out a `<( )`, whose commands read the one around it and may pass it on."""
+    return any(
+        word in ("<", "<>", "<<<") and getattr(word, "redirect", None) and getattr(before, "redirect", None) != "fd"
+        and not (after == "/dev/stdin" or DESCRIPTOR_FILE.fullmatch(after) or (inherited and after.startswith("<(")))
+        for before, word, after in zip(["", *toks], toks, toks[1:])
+    )
+
+
+def runs_unknown(command: Command) -> bool:
+    """True when a variable or a substitution gives the command itself, as in `eval "$line"`."""
+    if command.header or command.start >= len(command.words):
+        return False
+    return command.words[command.start].startswith(("$", "`"))
+
+
+def echoed_words(commands: list[Command]) -> str | None:
+    """The words that a lone `echo` or `printf` prints, with SPLIT between them, else None."""
+    toks = own_words(commands[0].words) if len(commands) == 1 else []
+    if not toks or command_name(toks) not in ECHOES:
+        return None
+    return SPLIT.join(path_form(w) for w in own_arguments(toks))
+
+
+def _sends(command: Command) -> bool:
+    """True for a command whose message text a rule judges: a request, a commit or a tag, a gh command
+    that publishes. Any other git or gh command, such as `git stripspace`, may only filter what it
+    reads, so the text goes on to the next stage."""
+    toks = own_words(command.words)
+    if command.header or not toks:
+        return False
+    return command_name(toks) in HTTP_TOOLS or git_parts(toks)[0] in GIT_SCANNED_SUBS or gh_publishes(toks) is not None
+
+
+def own_places(toks: list[str]) -> list[int]:
+    """Where the arguments of a command stand, without the redirections the scanner marked."""
+    return [
+        k for k in range(1, len(toks))
+        if not getattr(toks[k], "redirect", None) and getattr(toks[k - 1], "redirect", None) != "op"
+    ]
+
+
+def own_arguments(toks: list[str]) -> list[str]:
+    return [toks[k] for k in own_places(toks)]
+
+
+def shell_options(toks: list[str]) -> tuple[bool, int | None]:
+    """Whether an option of a shell command introduces a script, and where the script stands, which is
+    the first word after the options; without such an option, where the file stands that it runs. `-c`
+    counts in a cluster such as `-lc` or `-ce`; after the name of a script file only `-c` alone is looked
+    for, since the options there are those of the file."""
+    found = value = False
+    file = None
+    places = own_places(toks)
+    for n, k in enumerate(places):
+        word = toks[k]
+        if word == "--" and not found:
+            return False, places[n + 1] if file is None and n + 1 < len(places) else file
+        if word.startswith(("-", "+")):
+            found = found or word == "-c" or (file is None and bool(SHELL_SCRIPT_OPTION.fullmatch(word)))
+            value = file is None and bool(SHELL_VALUE_OPTION.fullmatch(word))
+        elif value:
+            value = False
+        elif found:
+            return True, k
+        elif file is None:
+            file = k
+    return found, None if found else file
+
+
+def unquoted(raw: str) -> str:
+    """The word that shlex reads from the raw text of one word."""
+
+    def text(piece: re.Match[str]) -> str:
+        if piece[3] is None:
+            return piece[piece.lastindex]
+        # between double quotes a backslash escapes only a double quote or a backslash
+        return re.sub(r'\\(["\\])', r"\1", piece[3])
+
+    return QUOTED_PIECE.sub(text, raw)
+
+
+def paired_spans(text: str) -> list[tuple[int, int]] | None:
+    """Where the raw words and operator runs of a text stand, or None when its quotes do not pair."""
+    out, at = [], 0
+    while at < len(text):
+        token = PAIRED_TOKEN.match(text, at)
+        if not token:
+            return None
+        if token[0][0] not in " \t\r\n":
+            out.append(token.span())
+        at = token.end()
+    return out
+
+
+def paired_tokens(text: str) -> list[str] | None:
+    spans = paired_spans(text)
+    return None if spans is None else [text[start:end] for start, end in spans]
+
+
+def data_words(body: str) -> list[str]:
+    """The words of a heredoc body that a program reads as data: no line is a command and no character
+    an operator. Quotes that pair hold a word together, as in `print("see the .env file")`."""
+    tokens = paired_tokens(body)
+    if tokens is None:
+        tokens = re.split(r"[\s;&|()<>]+", body)
+    words = (re.sub(r"""['"\\]""", "", token) for token in tokens if token.strip(";&|()<>"))
+    return [word for word in words if word]
+
+
+def link_pipes(commands: list[Command]) -> list[Command]:
+    for before, after in zip(commands, commands[1:]):
+        if after.op in PIPES:
+            before.pipe_to = after
+    return commands
+
+
+def flat_commands(
+    text: str, op: str = "", piped: bool = False, quoted: Sequence[tuple[int, int]] = ()
+) -> list[Command]:
+    """The commands of a text that the walk cannot follow: each line, operator and backtick starts one,
+    quotes and comments mean nothing, and no redirection is marked. What it judges beyond the commands
+    of the text is mostly text the shell refuses to run. The script that one of them gives to `eval` or
+    `bash -c` is read by _Reader.finish. quoted is where words with quotes stand that another reading
+    keeps whole: the path of each is judged there, and its pieces are marked here. A command that begins
+    inside of one is judged here only."""
+    out: list[Command] = []
+    cur = Command(op=op, piped=piped, flat=True)
+    begun, spans = 0, iter(quoted)  # where the command begins, and the quoted words from here on
+    start, end = next(spans, (len(text), len(text)))
+    named = False  # the next word is the name of a function
+    timed = False  # `time` stands before it, and may have options
+    for found in FLAT_TOKEN.finditer(text):
+        token = found[0]
+        if token[0] in "\n;|()`" or token in ("&", "&&"):
+            if cur.words:
+                out.append(cur)
+            elif token in "\n(`" and cur.op:
+                continue  # an operator at the end of a line, or before a parenthesis, goes on
+            op = ";" if token == "\n" else token
+            cur, timed, begun = Command(op=op, piped=op == "|", flat=True), False, found.end()
+        elif cur.words or not (named or token in FLAT_DROPPED or (timed and token in ("-p", "--"))):
+            while end <= found.start():
+                start, end = next(spans, (len(text), len(text)))
+            cur.words.append(as_quoted(token) if begun <= start <= found.start() else token)
+        else:
+            named, timed = token == "function", timed or token == "time"
+    if cur.words:
+        out.append(cur)
+    return link_pipes(out)
+
+
+def shlex_commands(text: str, op: str = "", piped: bool = False) -> list[Command]:
+    """The commands of a text as shlex splits it, or as blanks do when its quotes do not pair: a
+    newline is a blank, and only an operator that stands alone ends a command."""
+    tokens = paired_tokens(text)
+    words = text.split() if tokens is None else [unquoted(token) for token in tokens]
+    out: list[Command] = []
+    cur = Command(op=op, piped=piped, flat=True)
+    for word in words:
+        if word in OPERATORS:
+            if cur.words:
+                out.append(cur)
+            cur = Command(op=word, piped=word == "|", flat=True)
+        else:
+            cur.words.append(word)
+    if cur.words:
+        out.append(cur)
+    return link_pipes(out)
+
+
+def as_quoted(token: str) -> Word:
+    word = Word(token)
+    word.quoted = True
+    return word
+
+
+def without_quotes(command: Command) -> Command:
+    """The flat command with each word whose own quotes pair as shlex reads it. The words of the command
+    itself are marked where they differ: the path they name is judged here and not there as well."""
+    words = [unquoted(word) if paired_tokens(word) else word for word in command.words]
+    for k, (written, word) in enumerate(zip(command.words, words)):
+        if written != word:
+            command.words[k] = as_quoted(written)
+    return Command(op=command.op, piped=command.piped, words=words, flat=True, unquoted=True)
+
+
+def flat_readings(text: str, op: str, piped: bool) -> tuple[list[Command], list[Command]]:
+    """The flat commands of a text, with the quotes of their words and without. When the quotes of the
+    whole text pair, a word without them keeps its blanks and operators."""
+    spans = paired_spans(text)
+    if spans is None:
+        begun = flat_commands(text, op, piped)
+        return begun, [without_quotes(command) for command in begun]
+    spans = [(start, end) for start, end in spans if any(ch in text[start:end] for ch in "'\"\\")]
+    whole = with_spans(text, [(start, end, unquoted(text[start:end]).translate(HIDDEN)) for start, end in spans])
+    bare = flat_commands(whole, op, piped)
+    for command in bare:
+        command.unquoted = True
+        command.words = [word.translate(SHOWN) for word in command.words]
+    return flat_commands(text, op, piped, spans), bare
+
+
+class _Listed:
+    """The commands listed so far of a text that is read flat. Two that agree in all that the rules read
+    of them get one verdict: their words, in each form and with their marks, and those of the command
+    their output goes to."""
+
+    def __init__(self) -> None:
+        self.seen: set[tuple[object, ...]] = set()
+        self.numbers: dict[tuple[object, ...], int] = {}  # one for each list of words
+        # the number of each command that others feed, which is kept so that its id stays its own
+        self.sinks: dict[int, tuple[Command, int]] = {}
+
+    def number(self, words: list[str]) -> int:
+        forms = tuple(
+            (str(w), path_form(w), getattr(w, "given", ()), getattr(w, "tail", ""), getattr(w, "redirect", None))
+            for w in words
+        )
+        return self.numbers.setdefault(forms, len(self.numbers))
+
+    def sink(self, command: Command | None) -> int | None:
+        if command is None:
+            return None
+        if id(command) not in self.sinks:
+            self.sinks[id(command)] = (command, self.number(command.words))
+        return self.sinks[id(command)][1]
+
+    def unseen(self, found: list[Command]) -> list[Command]:
+        """Those not listed yet, each once."""
+        new = []
+        for command in found:
+            key = (
+                command.piped, command.op, command.header, command.flat, command.message, self.number(command.words),
+                tuple(command.body), self.sink(command.pipe_to),
+            )
+            if key not in self.seen:
+                self.seen.add(key)
+                new.append(command)
+        return new
+
+
+def read_flat(reader: _Reader, cut: _Cut, before: list[Command]) -> Script:
+    """The commands read before the cut, and the text from there on read flat."""
+    # what the text around this one has read is not read a second time
+    spans = [
+        (start, end, given.replace(SPLIT, " ").replace(UNKNOWN_PART, FLAT_PART))
+        for start, (end, given) in reader.known.items() if start >= cut.at
+    ]
+    rest = with_spans(reader.text, spans, cut.at)
+    begun, bare = flat_readings(rest, cut.op, cut.piped)
+    if cut.pipeline and cut.op in PIPES:
+        cut.pipeline.plain = False  # its last stages are not known
+        for command in before[slice(*cut.feeds)] if cut.feeds and begun else ():
+            command.pipe_to = command.pipe_to or begun[0]
+    reader.listed = before + begun
+    commands: list[Command] = []
+    reader.finish(before, commands)
+    flat: list[Command] = []
+    reader.finish(begun, flat)
+    listed = _Listed()
+    listed.unseen(flat)
+    if "\\\n" in rest:
+        # the shell joins the lines of a continued command, though not after a comment: read both ways
+        joined = JOINED_LINE.sub(lambda m: "" if m[1] == "\n" else m[0], rest)
+        for readings, more in zip((begun, bare), flat_readings(joined, cut.op, cut.piped)):
+            readings += more
+    again = [*shlex_commands(rest, cut.op, cut.piped), *begun, *bare]
+    for command in listed.unseen(again):
+        found: list[Command] = []
+        reader.finish([command], found)
+        reader.reread += [command, *listed.unseen(found[1:])]
+    single = Command(op=cut.op, piped=cut.piped, flat=True)
+    single.words = [w for c in shlex_commands(rest) for w in c.words]
+    if single.words:
+        reader.whole += listed.unseen([single])
+    comments = [(start, end, "") for start, end in reader.comments if end <= cut.at]
+    return Script(commands + flat, cut.at, with_spans(reader.text, comments), reader)
+
+
+def read_followed(reader: _Reader) -> Script:
+    """The commands of a text, read flat from the first one that the walk cannot follow."""
+    level, scope = reader.level, _Scope(reader, None, blocked=False)
+    try:
+        scope.run(0)
+    except _Unfollowed:
+        reader.level = level
+        return read_flat(reader, reader.cut, scope.commands[: reader.cut.count])
+    reader.listed = scope.commands
+    commands: list[Command] = []
+    reader.finish(scope.commands, commands)
+    return Script(commands, None, with_spans(reader.text, [(*span, "") for span in reader.comments]), reader)
+
+
+def _read(
+    text: str, depth: int, level: int, spent: list[int], known: dict[int, tuple[int, str]], outer: bool = False
+) -> Script:
+    spent[0] += len(text) - sum(end - start for start, (end, _) in known.items())
+    readings = [read_followed, lambda reader: read_flat(reader, _Cut(), [])]
+    if not outer and (spent[0] > READING_LIMIT or level > NESTING_LIMIT):
+        del readings[0]
+    for reading in readings:
+        try:
+            return reading(_Reader(text, depth, level, spent, known, outer))
+        except Exception:
+            # The one broad handler of this file. An exception in a hook is an exit code that blocks
+            # nothing, so a fault of the scanner must not let the call through: the whole text is read
+            # flat instead, or, when that fails too, only split, and every rule still judges it.
+            continue
+    return Script(flat_commands(text), 0, text, _Reader(text, depth, level, spent, {}, outer))
+
+
+def with_spans(text: str, spans: list[tuple[int, int, str]], at: int = 0, stop: int | None = None) -> str:
+    """The text from at up to stop, with another text in place of each span."""
+    kept = []
+    for start, end, other in spans:
+        kept += [text[at:start], other]
+        at = end
+    return "".join(kept) + text[at:stop]
+
+
+def read_script(text: str) -> Script:
+    """Every command of a command text, each once, in the order of the text; the commands of a script
+    that a command runs, and then of its substitutions, come right after it. It never raises."""
+    return _read(text, 0, 0, [0], {}, outer=True)
+
+
+def command_words(command: Command) -> list[str]:
+    """The command and its arguments, after the assignments and wrappers in front of it. A heredoc
+    body is an argument only of a command that has a name."""
+    toks = strip_wrappers(command.words)
+    return toks + command.body if toks else []
+
+
+def segments(text: str) -> list[tuple[str, list[str]]]:
+    """(operator, words) of each command of a text, the wrappers in front of it removed. The operator
+    is `|` for every command that reads a pipe. No rule calls it: it is the short view of read_script
+    that the in-process tests compare, without what check_bash also judges of a text read flat."""
+    return [
+        ("|" if command.piped else command.op, command_words(command))
+        for command in read_script(text).commands
+        if not command.header
+    ]
+
+
+def redirection_end(toks: list[str], i: int) -> int:
+    """The offset after the redirection that the scanner marked at i, or i when there is none."""
+    roles = [getattr(tok, "redirect", None) for tok in toks[i : i + 2]]
+    if roles[0] == "op":
+        return min(i + 2, len(toks))
+    if roles[1:] == ["op"] and (roles[0] == "fd" or LONG_DESCRIPTOR.fullmatch(toks[i])):
+        return min(i + 3, len(toks))
+    return i + (roles[0] == "fd")  # the descriptor of a heredoc stands alone
+
+
+def gives_way(toks: list[str], i: int) -> bool:
+    """True for a substitution that may give no word, or the wrapper of the word that follows it."""
+    return (
+        getattr(toks[i], "vanishes", False) and i + 1 < len(toks) and not getattr(toks[i + 1], "redirect", None)
+    )
+
+
+def wrapper_end(toks: list[str]) -> int:
+    """How many words stand in front of the command itself: assignments, redirections, wrappers with their
+    options, and a substitution that another word follows, as in `$(command -v sudo) rm x`,
+    `env $(cat vars) rm x` or `sudo -u $(id -un) rm x`."""
     i = 0
     while i < len(toks):
         t = toks[i]
-        if ASSIGNMENT.match(t):
-            if t.startswith("CONCLAVE_"):
-                deny(
-                    "destructive-command",
-                    "an inline CONCLAVE_* assignment is not an override; overrides come from the environment Claude Code was started with.",
-                )
+        if SHELL_ASSIGNMENT.match(t):
             i += 1
-            continue
-        if Path(t).name in WRAPPERS:
+        elif (after := redirection_end(toks, i)) > i:
+            i = after
+        elif Path(t).name in WRAPPERS or t == "builtin":
             i += 1
             # skip wrapper options such as `timeout 30` or `sudo -u user`
-            while i < len(toks) and (
-                toks[i].startswith("-") or (Path(t).name == "timeout" and re.match(r"^\d", toks[i]))
-            ):
-                i += 1
-            continue
-        break
-    return toks[i:]
+            while i < len(toks):
+                after = redirection_end(toks, i)
+                if after == i and (
+                    toks[i].startswith("-") or gives_way(toks, i)
+                    or (Path(t).name == "timeout" and re.match(r"^\d", toks[i]))
+                ):
+                    after += 1
+                if after == i:
+                    break
+                i = after
+        elif gives_way(toks, i) and not toks[i + 1].startswith("-"):
+            i += 1
+        else:
+            break
+    return i
+
+
+def own_words(words: list[str]) -> list[str]:
+    """The command and its arguments. A redirection in front of it counts as one behind it, or behind the
+    name of a command that writes to its last argument."""
+    end, i, redirections = wrapper_end(words), 0, []
+    while i < end:
+        after = redirection_end(words, i)
+        redirections += words[i:after]
+        i = max(after, i + 1)
+    own = words[end:]
+    at = 1 if redirections and own and Path(own[0]).name in WRITE_VERBS else len(own)
+    return own[:at] + redirections + own[at:]
+
+
+def strip_wrappers(toks: list[str]) -> list[str]:
+    """own_words of toks. It denies an inline CONCLAVE_* assignment."""
+    if any(t.startswith("CONCLAVE_") and SHELL_ASSIGNMENT.match(t) for t in toks[: wrapper_end(toks)]):
+        deny(
+            "destructive-command",
+            "an inline CONCLAVE_* assignment is not an override; overrides come from the environment Claude Code was started with.",
+        )
+    return own_words(toks)
 
 
 def git_parts(toks):
@@ -1824,6 +3667,10 @@ LOCAL_HOST = re.compile(
 )
 
 
+def command_name(toks: list[str]) -> str:
+    return Path(path_form(toks[0])).name
+
+
 def host_of(url):
     m = re.match(r"^(?:[a-z][a-z0-9+.-]*://)?(?:[^/@\s]*@)?([^/:?#\s]+)", url, re.I)
     return m.group(1).lower() if m else ""
@@ -1835,14 +3682,16 @@ def host_allowed(host):
     return host in EXTRA_HOSTS or any(host.endswith("." + h) for h in EXTRA_HOSTS)
 
 
-def check_outbound(data, op, toks):
+def check_outbound(data, op, toks, message=""):
+    """message is the heredoc text that a pipe brings to the command."""
     if not toks:
         return
-    head = Path(toks[0]).name
+    head = command_name(toks)
+    forms = [path_form(t) for t in toks]
     if head in HTTP_TOOLS:
         urls = [
             t
-            for t in toks[1:]
+            for t in forms[1:]
             if re.match(r"^(?:https?|ftp)://", t, re.I) or re.match(r"^[a-z0-9.-]+\.[a-z]{2,}(?:[/:]|$)", t, re.I)
         ]
         hosts = [host_of(u) for u in urls]
@@ -1850,7 +3699,7 @@ def check_outbound(data, op, toks):
             t in DATA_FLAGS
             or t.startswith(tuple(f + "=" for f in DATA_FLAGS))
             or re.match(r"^-[A-Za-z]*[dFT][A-Za-z]*$", t)
-            for t in toks[1:]
+            for t in forms[1:]
         )
         method = next(
             (
@@ -1862,7 +3711,7 @@ def check_outbound(data, op, toks):
         )
         sends = sends or method in ("POST", "PUT", "PATCH") or op == "|" or any(t.startswith("@") for t in toks[1:])
         if sends:
-            phits = find_pii(" ".join(toks[1:]))
+            phits = find_pii(" ".join([*toks[1:], message]))
             if phits:
                 report_pii(data, pii_detail(f"the `{head}` request", phits))
         # each argument leaves the machine as the shell wrote it
@@ -1879,7 +3728,7 @@ def check_outbound(data, op, toks):
                 f"`{head}` would send data to {bad}. Only localhost, private ranges and CONCLAVE_ALLOWED_HOSTS may receive request bodies or uploads.",
             )
     if head in TRANSFER_TOOLS:
-        targets = [t for t in toks[1:] if not t.startswith("-")]
+        targets = [t for t in forms[1:] if not t.startswith("-")]
         hosts = []
         for t in targets:
             m = re.match(r"^(?:[^@\s:]+@)?([^:/\s]+):", t)
@@ -1896,14 +3745,16 @@ def check_outbound(data, op, toks):
             )
 
 
-def check_git(data, toks):
+def check_git(data, toks, message=""):
+    """message is the heredoc text that the command reads, as its commit or tag message."""
     sub, args = git_parts(toks)
     if not sub:
         return
     cwd = data.get("cwd") or os.getcwd()
     in_sub = is_subagent(data)
-    flags = [a for a in args if a.startswith("-")]
-    positional = [a for a in args if not a.startswith("-")]
+    forms = [path_form(a) for a in args]
+    flags = [a for a in forms if a.startswith("-")]
+    positional = [a for a in forms if not a.startswith("-")]
 
     if sub in ("commit", "push", "tag") and in_sub:
         deny(
@@ -1912,8 +3763,8 @@ def check_git(data, toks):
         )
     if sub in ("commit", "push", "tag") and not in_sub:
         PENDING_ASK.append(f"git {sub}")
-    if sub in ("commit", "tag"):
-        msg = " ".join(args)
+    if sub in GIT_SCANNED_SUBS:
+        msg = " ".join([*args, message])
         hits = find_pii(msg, cwd)
         if hits:
             report_pii(data, pii_detail(f"the `git {sub}` message", hits))
@@ -1932,7 +3783,7 @@ def check_git(data, toks):
             or any(re.match(r"^-[a-zA-Z]*a", f) for f in flags),
         )
     elif sub == "add":
-        scan_add(data, cwd, args)
+        scan_add(data, cwd, forms)
     elif sub == "push":
         check_push(cwd, flags, positional)
     elif sub == "reset" and any(f in ("--hard", "--merge") for f in flags):
@@ -2185,7 +4036,6 @@ def scan_add(data, cwd, args):
 
 
 RM_LIKE = {"rm", "shred", "unlink", "rmdir"}
-REMOVAL_NAME = re.compile(rf"\b(?:{'|'.join(sorted(RM_LIKE))})\b")
 GLOBAL_INSTALLS = [
     (
         ("npm",),
@@ -2232,7 +4082,7 @@ ANY_TRUSTED_NAME = "|".join(TRUSTED_NAMES)
 # which a script in double quotes leaves, would read as a relative path once replaced.
 TRUSTED_REFERENCE = re.compile(rf"(?<!\\)\$(?:({ANY_TRUSTED_NAME})(?![A-Za-z0-9_])|\{{({ANY_TRUSTED_NAME})\}})")
 # The same names with quotes or backslashes anywhere before their last letter. `"$P"WD` is another
-# variable followed by letters, and shlex drops the quotes that tell it from `$PWD`.
+# variable followed by letters, and its word loses the quotes that tell it from `$PWD`.
 QUOTING = r"""["'\\]*"""
 QUOTED_REFERENCE = re.compile(rf"\${QUOTING}(?:\{{{QUOTING})?({'|'.join(QUOTING.join(n) for n in TRUSTED_NAMES)})")
 # `NAME=`, `NAME+=` and `NAME:=` (as in `${NAME:=x}`), wherever they stand in the text.
@@ -2255,38 +4105,6 @@ MODE_WORD = re.compile(r"^[0-7]{3,4}$|^[ugoa]*[+-=]")
 DASH_MODE = re.compile(r"-[rwxXstugoa0-7,+=][rwxXstugoa0-7,+=-]*")
 
 
-def uncommented(text: str) -> str | None:
-    """The text without its comments, or None when the scan cannot follow it: a `#` that is wrongly
-    taken for a comment would hide the targets after it. A heredoc, `(( ))` and whatever RAW_WORD
-    has no match for are not followed, nor is a `#` glued to a `)`: it starts a comment after a
-    subshell, and goes on with the word after `$( )` or `<( )`."""
-    kept, start, at = [], 0, 0
-    while at < len(text):
-        if text[at] in " \t\n":
-            at += 1
-        elif text[at] == "#":
-            kept.append(text[start:at])
-            end = text.find("\n", at)
-            start = at = len(text) if end < 0 else end
-        else:
-            word = RAW_WORD.match(text, at)
-            if not word:
-                return None
-            at = word.end()
-            if word[0][0] in ";&|()<>" and (
-                "<<" in word[0] or "((" in word[0] or (word[0][-1] in "<>)" and text[at : at + 1] == "#")
-            ):
-                return None
-    return "".join(kept) + text[start:]
-
-
-def quotes_paired(text: str, segs: list[tuple[str, list[str]]]) -> bool:
-    """True when the quotes of the text, and of each script that segments read inside it, are surely
-    paired as the shell pairs them. Otherwise a word may have kept the quotes around its path."""
-    scripts = [w for _, toks in segs if toks and Path(toks[0]).name in SHELLS | {"eval"} for w in toks[1:]]
-    return all(uncommented(part) == part and strict_tokens(part) is not None for part in (text, *scripts))
-
-
 def trusted_values(data: dict, raw: str) -> dict[str, str]:
     """The value of each variable the check replaces in a target: what the hook itself knows, never
     what the shell will hold. A name that the command text assigns, or writes with quotes inside it,
@@ -2306,8 +4124,9 @@ def trusted_values(data: dict, raw: str) -> dict[str, str]:
 
 def read_target(word: str, trusted: dict[str, str], paired: bool) -> tuple[str, bool]:
     """The word with its references to trusted variables replaced, and whether it still cannot be
-    read. The text is for judging only: a reason names the word as it is written. paired is
-    quotes_paired for the text the word comes from."""
+    read. The text is for judging only: a reason names the word as it is written. paired is False for
+    a word of the flat reading, which may have kept the quotes around its path."""
+    word = path_form(word)
     if not any(mark in word for mark in UNREADABLE_MARKS):
         return word, False
 
@@ -2346,10 +4165,11 @@ def read_target(word: str, trusted: dict[str, str], paired: bool) -> tuple[str, 
 def removal_reasons(head: str, word: str, path: Path, recursive: bool, project: Path, data: dict) -> list[str]:
     """Why a removal of path is denied, naming the word as it is written; empty when it is not."""
     reasons = []
+    named = named_word(word)
     if str(path) in ("/", str(HOME)) or path == project or under(path, project / ".git"):
-        reasons.append(f"`{head}` on `{word}` would remove the project, its history or the home directory.")
+        reasons.append(f"`{head}` on `{named}` would remove the project, its history or the home directory.")
     if not (under(path, project) or is_temp(path, data)):
-        reasons.append(f"`{head}` on `{word}` is outside the project directory.")
+        reasons.append(f"`{head}` on `{named}` is outside the project directory.")
     if recursive and under_protected_home(path):
         reasons.append(f"`{head} -r` on a protected home path.")
     return reasons
@@ -2369,9 +4189,7 @@ def recursive_permissions(toks: list[str]) -> bool:
 
 
 def without_shred_values(words: list[str]) -> list[str]:
-    """The arguments of shred without the count, size or file that an option takes as its next word.
-    What an unquoted substitution leaves there is kept: the words after it are lost, so it is the
-    only one that can be reported."""
+    """The arguments of shred without the count, size or file that an option takes as its next word."""
     out = []
     rest = iter(words)
     for word in rest:
@@ -2379,9 +4197,7 @@ def without_shred_values(words: list[str]) -> list[str]:
         if word == "--":
             break
         if SHRED_VALUE_OPTION.fullmatch(word):
-            value = next(rest, "")
-            if value.endswith("$") or any(mark in value for mark in PROCESS_SUBSTITUTIONS):
-                out.append(value)
+            next(rest, None)
     return out + list(rest)
 
 
@@ -2397,7 +4213,7 @@ def unread_removals(data: dict, head: str, toks: list[str], read: Callable[[str]
         if word.startswith("-"):
             continue
         text, opaque = read(word)
-        if text != word:
+        if text != path_form(word):
             for reason in removal_reasons(head, word, resolve(text, cwd), recursive, project, data):
                 deny("destructive-command", reason)
         if opaque:
@@ -2415,18 +4231,32 @@ def unread_permissions(data: dict, head: str, args: list[str], read: Callable[[s
     unread = []
     for i, word in enumerate(t for t in args if not t.startswith("-")):
         # tested on the word as written: a replaced path starts with a slash and would match
-        if MODE_WORD.match(word) and not any(mark in word for mark in PROCESS_SUBSTITUTIONS):
+        form = path_form(word)
+        if MODE_WORD.match(form) and not any(mark in form for mark in PROCESS_SUBSTITUTIONS):
             continue
         text, opaque = read(word)
-        if text != word and permission_off_limits(resolve(text, cwd), project, data):
+        if text != form and permission_off_limits(resolve(text, cwd), project, data):
             deny("destructive-command", f"recursive `{head}` outside the project or on its root.")
         if opaque and (i > 0 or given):
             unread.append(word)
     return unread
 
 
+def without_pii(word: str) -> str:
+    """The word as it is written, or without what its substitutions hold when that names a person."""
+    form = path_form(word)
+    return form if form != word and find_pii(word) else word
+
+
+def named_word(word: str) -> str:
+    """The word for a denial: as it is written, or on one line when it holds a control character."""
+    shown = without_pii(word)
+    return shown if shown.isprintable() else shown_word(shown)
+
+
 def shown_word(word: str) -> str:
     """The word on one line and cut, for a prompt: a substitution can hold lines of prose."""
+    word = without_pii(word)
     shown = "".join(ch if ch.isprintable() else " " for ch in word[:SHOWN_WORD_LENGTH])
     return shown + ("..." if len(word) > SHOWN_WORD_LENGTH else "")
 
@@ -2448,23 +4278,20 @@ def report_unreadable(data: dict, action: str, words: list[str]) -> None:
     PENDING_UNREADABLE.append(finding)
 
 
-def check_unread_targets(data: dict, cmd: str, segs: list[tuple[str, list[str]]]) -> None:
+def check_unread_targets(data: dict, script: Script, judged: list[tuple[Command, list[str]]]) -> None:
     """The targets of the removals and recursive permission changes of a whole call, read with the
     trusted variables replaced. It runs once, after every other check of the call, so that a definite
-    violation anywhere in the text is the one named, from a subagent too. segs are the marked
-    segments of cmd. A word in a comment of the outer text is no target here when uncommented can
-    follow that text, though the other checks judge it; a comment inside a script given to `bash -c`
-    is kept."""
-    text = uncommented(cmd)
-    if text is None:
-        text = cmd
-    if not any(mark in text for mark in UNREADABLE_MARKS):
+    violation anywhere in the text is the one named, from a subagent too. judged holds each command
+    of the script with its words. A comment gives no variable a value. The words of a text that is read
+    flat are named as they are written, so their unquoted form is not judged here."""
+    if not any(mark in script.uncommented for mark in UNREADABLE_MARKS):
         return
-    if text != cmd:
-        segs = segments(text, marked=True)
-    read = partial(read_target, trusted=trusted_values(data, text), paired=quotes_paired(text, segs))
-    for _, toks in segs:
-        head = Path(toks[0]).name if toks else ""
+    trusted = trusted_values(data, script.uncommented)
+    for command, toks in judged:
+        if command.unquoted:
+            continue
+        read = partial(read_target, trusted=trusted, paired=not command.flat)
+        head = command_name(toks) if toks else ""
         if head in RM_LIKE:
             action, unread = f"`{head}`", unread_removals(data, head, toks, read)
         elif head in PERMISSION_COMMANDS and recursive_permissions(toks):
@@ -2475,27 +4302,27 @@ def check_unread_targets(data: dict, cmd: str, segs: list[tuple[str, list[str]]]
             report_unreadable(data, action, unread)
 
 
-def check_destructive(data, op, toks, raw=""):
+def check_destructive(data, op, toks, env_hint=False):
+    """env_hint is True when the text of the call names a virtual environment, where pip installs."""
     if not toks:
         return
-    head = Path(toks[0]).name
+    head = command_name(toks)
     cwd = data.get("cwd") or os.getcwd()
     project = project_dir(data)
-    env_hint = "activate" in raw or "venv" in raw or "VIRTUAL_ENV" in raw
     if head in ("sudo", "doas", "su"):
         deny("destructive-command", "`sudo` is never run by the team; tell the user what needs root.")
     if head in RM_LIKE:
         recursive = recursive_removal(head, toks)
         for t in removal_words(toks):
-            if t.startswith("-"):
+            if t.startswith("-") or getattr(t, "quoted", False):
                 continue
-            for reason in removal_reasons(head, t, resolve(t, cwd), recursive, project, data):
+            for reason in removal_reasons(head, t, resolve(path_form(t), cwd), recursive, project, data):
                 deny("destructive-command", reason)
     if head in PERMISSION_COMMANDS:
         if recursive_permissions(toks) and any(
             permission_off_limits(resolve(t, cwd), project, data)
-            for t in toks[1:]
-            if not t.startswith("-") and not MODE_WORD.match(t)
+            for t in map(path_form, toks[1:])
+            if not t.startswith("-") and not MODE_WORD.match(t) and not getattr(t, "quoted", False)
         ):
             deny("destructive-command", f"recursive `{head}` outside the project or on its root.")
         if "777" in toks:
@@ -2518,7 +4345,7 @@ def check_destructive(data, op, toks, raw=""):
                     break
                 deny(
                     "destructive-command",
-                    f"`{head} {' '.join(args[:2])}` installs outside the project. Use the project's environment (venv, node_modules, a pinned tool in the build) or ask the user to install it.",
+                    f"`{head} {' '.join(named_word(path_form(a)) for a in args[:2])}` installs outside the project. Use the project's environment (venv, node_modules, a pinned tool in the build) or ask the user to install it.",
                 )
     if head == "python" or head == "python3":
         if (
@@ -2536,13 +4363,14 @@ WRITE_VERBS = {"tee", "cp", "mv", "install", "mkdir", "touch", "ln", "truncate",
 REDIRECTS = {">", ">>", ">|", "&>", "&>>"}
 
 
-def check_scope_bash(data, toks, raw):
+def check_scope_bash(data, toks):
     cwd = data.get("cwd") or os.getcwd()
     if not toks:
         return
-    head = Path(toks[0]).name
+    head = command_name(toks)
+    toks = [path_form(t) for t in toks]
     targets = []
-    # redirections: shlex with punctuation_chars splits '>' as its own token
+    # the scanner makes each redirection operator a word; a quoted `>` reads the same here
     for i, t in enumerate(toks):
         if t in REDIRECTS or t == ">" or t == ">>":
             if i + 1 < len(toks):
@@ -2556,30 +4384,38 @@ def check_scope_bash(data, toks, raw):
     if head == "sed" and any(t == "-i" or t.startswith("-i") for t in toks[1:]):
         targets.extend(t for t in toks[1:] if not t.startswith("-") and "/" in t)
     for t in targets:
-        if t.startswith("/dev/"):
+        if t.startswith("/dev/") or getattr(t, "quoted", False):
             continue
         if under_protected_home(t):
             deny(
                 "destructive-command",
-                f"writing to `{t}`, a credential or machine-configuration path in the home directory.",
+                f"writing to `{named_word(t)}`, a credential or machine-configuration path in the home directory.",
             )
         p = resolve(t, cwd)
         if any(under(p, s) for s in SYSTEM_DIRS):
-            deny("destructive-command", f"writing to `{t}` under a system directory.")
+            deny("destructive-command", f"writing to `{named_word(t)}` under a system directory.")
         if not inside_project(t, data):
             deny(
                 "stay-in-project",
-                f"writing to `{t}`, outside the project directory. Only the project, temp dirs and the scratchpad are writable.",
+                f"writing to `{named_word(t)}`, outside the project directory. Only the project, temp dirs and the scratchpad are writable.",
             )
 
 
 def check_secret_tokens(toks):
-    for t in toks:
-        if "/" in t or t.startswith(".") or t.lower() in ("credentials", "token", "kubeconfig"):
+    """A word is judged as it stands and, when it holds a `${NAME:-word}` or a pattern such as `@(a|b)`,
+    with that word or each alternative in its place: the command opens the file that it names. So is what
+    follows a `$( )`, as in `$(git rev-parse --show-cdup).env`."""
+    for word in toks:
+        for t in (path_form(word), *getattr(word, "given", ()), getattr(word, "tail", "")):
+            if not ("/" in t or t.startswith(".") or t.lower() in ("credentials", "token", "kubeconfig")):
+                continue
             if is_secret_file(t):
+                name = Path(t).name
+                if find_pii(name):  # a default is text that the reason need not show
+                    name = Path(path_form(word)).name
                 deny(
                     "read-secret-file",
-                    f"`{Path(t).name}` is a secret file; its contents never enter the context. Use the sample or ask the user for the variable name.",
+                    f"`{named_word(name)}` is a secret file; its contents never enter the context. Use the sample or ask the user for the variable name.",
                 )
 
 
@@ -2588,15 +4424,22 @@ GH_PUBLISHING = {("pr", "create"), ("pr", "merge"), ("pr", "comment"), ("pr", "r
                  ("release", "edit"), ("gist", "create"), ("repo", "create")}
 
 
-def check_gh(data, toks):
-    if not toks or Path(toks[0]).name != "gh" or len(toks) < 3:
-        return
-    pair = (toks[1], toks[2])
-    if pair not in GH_PUBLISHING and toks[1] != "api":
+def gh_publishes(toks: list[str]) -> tuple[str, str] | None:
+    """The two words after `gh` when the command may publish what it is given, else None."""
+    if len(toks) < 3 or command_name(toks) != "gh":
+        return None
+    pair = (path_form(toks[1]), path_form(toks[2]))
+    return pair if pair in GH_PUBLISHING or pair[0] == "api" else None
+
+
+def check_gh(data, toks, message=""):
+    """message is the heredoc text that the command reads, as its body."""
+    pair = gh_publishes(toks)
+    if pair is None:
         return
     if is_subagent(data):
         deny("subagent-no-git", f"`gh {' '.join(pair)}` from a subagent publishes on the user's behalf; only the main session does, after approval.")
-    hits = find_pii(" ".join(toks[3:]), data.get("cwd"))
+    hits = find_pii(" ".join([*toks[3:], message]), data.get("cwd"))
     if hits:
         report_pii(data, pii_detail(f"the `gh {' '.join(pair)}` text", hits))
     if pair in GH_PUBLISHING:
@@ -2606,20 +4449,28 @@ def check_gh(data, toks):
 ECHOES = {"echo", "printf"}
 
 
-def echoed_to_config(segs: list[tuple[str, list[str]]]) -> list[str]:
+def names_config(targets: list[str]) -> bool:
+    return any(text_kind(path_form(t)) is TextKind.CONFIG for t in targets)
+
+
+def echoed_to_config(commands: list[Command]) -> list[str]:
     """The text of each echo or printf whose output a redirect or a following tee writes to
     a config file: the arguments joined as the command prints them."""
     out = []
-    for i, (_, toks) in enumerate(segs):
-        words = strip_wrappers(toks)
-        if not words or Path(words[0]).name not in ECHOES:
+    into_config: dict[int, bool] = {}  # by the command that many of them may feed
+    for command in commands:
+        words = own_words(command.words)
+        if command.header or not words or command_name(words) not in ECHOES:
             continue
-        targets = [words[k + 1] for k in range(len(words) - 1) if words[k] in REDIRECTS]
-        if i + 1 < len(segs) and segs[i + 1][0] in ("|", "|&"):
-            sink = strip_wrappers(segs[i + 1][1])
-            if sink and Path(sink[0]).name == "tee":
-                targets += [w for w in sink[1:] if not w.startswith("-") and w not in REDIRECTS]
-        if TextKind.CONFIG not in {text_kind(t) for t in targets}:
+        written = names_config([words[k + 1] for k in range(len(words) - 1) if words[k] in REDIRECTS])
+        if command.pipe_to and not written:
+            if id(command.pipe_to) not in into_config:
+                sink = own_words(command.pipe_to.words)
+                into_config[id(command.pipe_to)] = bool(sink) and command_name(sink) == "tee" and names_config(
+                    [w for w in sink[1:] if not w.startswith("-") and w not in REDIRECTS]
+                )
+            written = into_config[id(command.pipe_to)]
+        if not written:
             continue
         args = [w for k, w in enumerate(words[1:], 1) if w not in REDIRECTS and words[k - 1] not in REDIRECTS]
         while args and args[0].startswith("-"):
@@ -2629,27 +4480,48 @@ def echoed_to_config(segs: list[tuple[str, list[str]]]) -> list[str]:
     return out
 
 
+def written_pii(bodies: list[tuple[list[str], str]], cwd: str | None) -> list[tuple[str, list[tuple[str, int]]]]:
+    """(file name, hits) for each file that a heredoc body with personal data is written to, each distinct
+    finding once. Only the name of a file bears on the reading, and only a manifest has one of its own, so
+    a body that goes to a thousand files is scanned once."""
+    found: list[tuple[str, list[tuple[str, int]]]] = []
+    names_of: dict[int, dict[str, str]] = {}  # by target list: how to scan for each name that is not exempt
+    seen: set[tuple[object, ...]] = set()
+    for targets, body in bodies:
+        if id(targets) not in names_of:
+            names = dict.fromkeys(Path(target).name for target in targets)
+            names_of[id(targets)] = {n: n if n in CONTACT_MANIFESTS else "" for n in names if not pii_exempt(n)}
+        names = names_of[id(targets)]
+        hits = {scan: find_file_pii(scan, body, cwd) for scan in set(names.values())}
+        findings = {scan: (frozenset(kind for kind, _ in h), min(n for _, n in h)) for scan, h in hits.items() if h}
+        key = (id(targets), frozenset(findings.items()))
+        if findings and key not in seen:
+            seen.add(key)
+            found += [(name, hits[scan]) for name, scan in names.items() if scan in findings]
+    return found
+
+
 DECLARERS = {"export", "readonly", "declare", "typeset", "local"}
 
 
-def shell_assignments(cmd: str) -> list[str]:
-    """The `NAME=value` words the shell assigns in cmd: the leading assignments of each
-    simple command, also after a wrapper such as env, and the arguments of export,
-    readonly, declare, typeset and local. The shell reads their values as strings."""
+def shell_assignments(commands: list[Command]) -> list[str]:
+    """The `NAME=value` words the shell assigns: the leading assignments of each command, also
+    after a wrapper such as env, those that start the items of an array, and the arguments of
+    export, readonly, declare, typeset and local. The shell reads their values as strings."""
     out: list[str] = []
-    start, declaring = True, False
-    for tok in tokenize(cmd):
-        if tok in OPERATORS:
-            start, declaring = True, False
-        elif ASSIGNMENT.match(tok) and (start or declaring):
-            out.append(tok)
-        elif declaring and tok.startswith("-"):
-            continue  # declare -x
-        elif start and (Path(tok).name in WRAPPERS or tok.startswith("-")):
-            continue  # env, sudo -E
-        else:
-            declaring = start and Path(tok).name in DECLARERS
-            start = False
+    for command in commands:
+        if command.header and not command.items:
+            continue
+        end = wrapper_end(command.words)
+        out += [word for word in command.words[:end] if SHELL_ASSIGNMENT.match(word)]
+        rest = command.words[end:]
+        if not rest or Path(rest[0]).name not in DECLARERS:
+            continue
+        for word in rest[1:]:
+            if SHELL_ASSIGNMENT.match(word):
+                out.append(word)
+            elif not word.startswith("-"):  # declare -x
+                break
     return out
 
 
@@ -2667,46 +4539,62 @@ def check_bash(data):
             "write-secret",
             f"the command contains a secret-looking value ({hits[0][0]}). Reference the secret through an environment variable the user set instead.",
         )
+    script = read_script(cmd)
+    commands = script.commands + script.reread
+    # an inline CONCLAVE_* assignment is denied here, before any other check
+    judged = [(command, command_words(command)) for command in commands if not command.header]
     # A heredoc body read as text is prose, not filenames; it is still scanned whole for
     # secrets (above) and, when it goes to a file, for pii like the Write tool's content.
     # Commit and PR text from a heredoc is scanned by the git and gh checks below.
-    without_bodies, bodies, values, scripts = split_heredocs(cmd)
-    for text in (without_bodies, *scripts):
-        for _, toks in segments(text):
-            check_secret_tokens(toks)
-        # the shell reads an assigned value as a string, as a config file does
-        if any(find_secrets(word, TextKind.CONFIG) for word in shell_assignments(text)):
-            deny(
-                "write-secret",
-                "the command assigns a secret-looking value to a shell variable. Reference the secret through an environment variable the user set instead.",
-            )
-    check_secret_tokens(values)
-    for targets, body in bodies:
-        if TextKind.CONFIG in {text_kind(t, body) for t in targets}:
+    for command, toks in judged:
+        check_secret_tokens(toks or command.body)
+    for command in commands:
+        if command.header:
+            check_secret_tokens(command.words)
+    # the shell reads an assigned value as a string, as a config file does
+    if any(find_secrets(word, TextKind.CONFIG) for word in shell_assignments(commands)):
+        deny(
+            "write-secret",
+            "the command assigns a secret-looking value to a shell variable. Reference the secret through an environment variable the user set instead.",
+        )
+    check_secret_tokens(script.values)
+    kinds: dict[int, set[TextKind | None]] = {}  # what the names of a target list say, once for all its bodies
+    for targets, body in script.bodies:
+        if id(targets) not in kinds:
+            kinds[id(targets)] = {path_kind(t) for t in targets}
+        named = kinds[id(targets)]
+        if TextKind.CONFIG in named or (None in named and text_kind("", body) is TextKind.CONFIG):
             for name, line in find_secrets(body, TextKind.CONFIG):
                 deny(
                     "write-secret",
                     f"the heredoc text contains a secret-looking value ({name}, line {line}). Keep secrets in an ignored file or an environment variable and reference them by name.",
                 )
-    for text in echoed_to_config(segments(cmd)):
+    for text in echoed_to_config(commands):
         for name, _ in find_secrets(text, TextKind.CONFIG):
             deny(
                 "write-secret",
                 f"the command writes a secret-looking value ({name}) to a config file. Keep secrets in an ignored file or an environment variable and reference them by name.",
             )
-    for targets, body in bodies:
-        for target in targets:
-            phits = find_file_pii(target, body, data.get("cwd"))
-            if phits:
-                report_pii(data, pii_detail(f"the heredoc text for `{Path(target).name}`", phits))
-    segs = segments(cmd, marked=True)
-    for op, toks in segs:
-        check_outbound(data, op, toks)
+    for name, phits in written_pii(script.bodies, data.get("cwd")):
+        report_pii(data, pii_detail(f"the heredoc text for `{name}`", phits))
+    env_hint = any(name in script.uncommented for name in ("activate", "venv", "VIRTUAL_ENV"))
+    for command, toks in judged:
+        op = "|" if command.piped else command.op
+        printed = [w for tok in toks[1:] for w in getattr(tok, "printed", ()) or (tok,)]
+        # with the words of an `echo` between backticks in its place as well, when there is one
+        for words in (toks, toks[:1] + printed) if printed != toks[1:] else (toks,):
+            check_outbound(data, op, words, command.message)
+            check_git(data, words, command.message)
+            check_gh(data, words, command.message)
+            # the pipe of a compound runs only in a shell that takes its script from there
+            check_destructive(data, op if command.piped and reads_pipe(command, words) else command.op, words, env_hint)
+            check_scope_bash(data, words)
+    for command in script.whole:
+        toks = command_words(command)
+        check_outbound(data, "|" if command.piped else command.op, toks)
         check_git(data, toks)
         check_gh(data, toks)
-        check_destructive(data, op, toks, cmd)
-        check_scope_bash(data, toks, cmd)
-    check_unread_targets(data, cmd, segs)
+    check_unread_targets(data, script, judged)
 
 
 # ---- rules: file tools -------------------------------------------------------------
@@ -2963,7 +4851,7 @@ def output_reading(data: dict) -> tuple[TextKind, Layout | None]:
         return config_or_free([f for f in (inp.get("path"), inp.get("glob")) if isinstance(f, str) and f]), grep_layout
     if tool != "Bash":
         return TextKind.FREE, None
-    # read with tokenize, not segments or strip_wrappers: those deny, a PreToolUse step
+    # read with tokenize, not command_words or strip_wrappers: those deny, a PreToolUse step
     words = tokenize(inp.get("command") or "")
     commands = simple_commands(words)
     if any(shows_environment(c) for c in commands):

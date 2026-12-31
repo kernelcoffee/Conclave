@@ -4468,17 +4468,24 @@ REGISTER_FACTS = {
                   # the repair after the mutation probes edits frozen tests and records new sums
                   "mutation probes"],
     "diff-coverage.sh": ["the wrapper is proven, the tool is not"],
-    "read-secret-file": ["a symbolic link is not followed"],
+    # a name that a pattern or two substitutions give is not always seen
+    "read-secret-file": ["a symbolic link is not followed", "a doubled negation ends up naming",
+                         "a substitution glued in front of it and another behind it is not seen"],
     "commit-secret": ["Only staged lines are read"],
     # its row serves `secrets`, and lifting it also opens the way out for project files
-    "send-data-out": ["project files and plain text are stopped like the rest", "`confidentiality` and `licences`"],
+    # and a download is judged too when it reads a pipe
+    "send-data-out": ["project files and plain text are stopped like the rest", "`confidentiality` and `licences`",
+                      "is judged as sending data, although it may only download"],
     "pii": ["any other kind is still reported there", "does not lift payment card, bank account or national id numbers",
             "only staged lines are read", "in its Linux form"],
     # Commands the rule lets through: a push by another name for the branch, the git commands other
     # than `commit` that make a commit, and the publishing commands missing from GH_PUBLISHING.
     "protect-history": ["Only the last commit of the branch is compared with the remote", "`git push origin HEAD`"],
-    "commit-approval": ["`git merge`", "`gh release upload`"],
-    "subagent-no-git": ["`git merge`", "`gh release upload`"],
+    # What another program runs from a heredoc body is not read, a commit included, and a commit has other forms unseen.
+    "commit-approval": ["`git merge`", "`gh release upload`", "heredoc body fed to another program",
+                        "`nice -n 5 git commit`"],
+    "subagent-no-git": ["`git merge`", "`gh release upload`", "heredoc body fed to another program",
+                        "is denied like one written first", "`nice -n 5 git commit`"],
     # `sudo` is stripped before the rule looks for it, and its pattern for a mode also matches paths.
     "destructive-command": ["inline `CONCLAVE_*` assignment", "`sudo` and `doas` are not denied themselves",
                             "starts with a slash, a dot or a digit", "`a/..`", "`0777`",
@@ -4490,8 +4497,26 @@ REGISTER_FACTS = {
                             "not by what the shell that runs the command holds", "A `cd` in the same text is not followed",
                             "do not withdraw the trust",
                             # and these pass, or hide a violation, where a reader would expect a prompt or a denial
-                            "A removal the check does not reach passes", "The words after an unquoted `$( )`",
-                            "are read as written"],
+                            "are read as written", "is read as the arguments of that program",
+                            "a here-string fed to a shell is not read as a script",
+                            # what the reader does with a variable, a function, a broken text and another shell's grammar
+                            "Nothing is followed", "A function body is judged where the text defines it",
+                            "is read flat from the command that holds the opener", "is read as bash, with POSIX sh as its subset",
+                            # and of a heredoc body: its hosts, a note that names a file, a sourced script
+                            "judged as a host of the request", "holds no command and no file name",
+                            "through `/dev/stdin` is not read as a script",
+                            # where such a body is no note, and where a script is read too readily or not at all
+                            "is no such text and its words are judged", "is judged as one word while",
+                            "also names a script file is read as a script", "as if a newline were a blank",
+                            "are read three levels deep", "receives as the output of a substitution",
+                            "A script kept in a variable is not read", "A heredoc body given to a function is not read",
+                            # the forms the review left as they are: each hides a command the shell runs
+                            "is read as the data of that command and not as a script",
+                            "among the arguments of a command in the text for `eval` or `bash -c`",
+                            "A removal behind a wrapper option whose value is a separate word is not seen",
+                            "is taken for the name of the command",
+                            "where a POSIX sh such as dash ends the string",
+                            "to a file whose name starts with a dash hides the command"],
     "no-secret-in-output": ["its own name there does not lift it"],
 }
 # The same for an override, by variable and value.

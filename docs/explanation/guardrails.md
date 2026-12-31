@@ -10,8 +10,8 @@ Facts the design rests on: a plugin cannot ship permission rules, so hooks are t
 enforcement it has; plugin hooks fire inside subagents with `agent_id` and `agent_type`
 set, which is how `subagent-no-git` tells a subagent from the main session; no hook sees
 assistant text before it is shown, so the output rule works on hand-backs and final
-messages, not on streaming text. Bash rules parse the command text (pipes, `&&`,
-`sh -c`, `git -C`), which is a tripwire, not a boundary.
+messages, not on streaming text. Bash rules [read the command text](#reading-a-command-text)
+as bash would and judge every command they find in it, which is a tripwire, not a boundary.
 
 Secret rules match a literal value, never a key name or a code expression. Known-prefix
 tokens match anywhere; a bare value after a credential key is a secret unless it is
@@ -70,3 +70,52 @@ Rules and overrides are listed in the [guardrail reference](../reference/guardra
 `CONCLAVE_ALLOW` refers to them. Adding a rule: a `check_*` function in `guard.py`, a
 `deny("<rule>", ...)` call with a reason that never contains the matched value, cases
 in `test_guard.py`, a row in that reference's table.
+
+## Reading a command text
+
+A rule can only judge a command it has found. One scanner of the raw text (`read_script`
+in `guard.py`) finds the commands and makes their words in the same walk, so the reader
+that ends a command is the one that decides what its words are. With one reader to split
+and another to make words, a text they read differently leaves a command judged by no
+rule, or judged with the words of the next line.
+
+No value is followed (assignment, `for` list, function call): a target that names a
+variable set that way cannot be read, and the rule says so instead of guessing. A `cd` is
+not followed either, and raises no prompt: a relative path and `$PWD` are judged against
+the directory of the call.
+
+A heredoc can hold prose, a script or data, so what reads it decides:
+
+```mermaid
+flowchart TD
+    body["heredoc body"] --> shell{"a shell reads it?"}
+    shell -->|yes| script["script: its commands are judged"]
+    shell -->|no| sink{"only cat, tee, git or gh message, at the top level?"}
+    sink -->|no| data["words judged as arguments"]
+    sink -->|yes| expands{"unquoted delimiter, with $ or backtick?"}
+    expands -->|no| text["text: no command, no file name"]
+    expands -->|yes| data
+```
+
+Text takes all three: a reader that only shows, writes or sends the body, at the top
+level, and a body the shell leaves as written. In any other body that no shell reads, the
+words are judged, and the substitutions of an unquoted one are judged as commands. The
+secret scan of the whole text reads every body, whichever way it goes.
+
+A body fed to another program is neither prose nor shell. Reading its lines as bash would
+deny a patch or a Python program for what it merely contains, and dropping it would lose
+the checks on a request body. So its words are arguments of that program, and what the
+program runs from them is not seen.
+
+In a text the scanner cannot follow, such as one with an unclosed quote, the commands
+before the one that holds the opener are read normally, since the shell may run those
+lines. From that command on the text is read flat, so nothing hides behind the quote. The
+price is a denial now and then on a text the shell
+would refuse. It raises no prompt of its own: the rules judge what the flat reading
+finds. A fault inside the scanner takes the same path, because a hook that raises blocks
+nothing.
+
+The cost of finding more commands is more prompts and subagent denials: a commit on the
+third line of a script asks, and `for f in a b; do rm -f "$f"; done` prompts because `$f`
+is not followed. The [limits](../reference/guardrails.md#limits-to-know) list what is
+still not found.

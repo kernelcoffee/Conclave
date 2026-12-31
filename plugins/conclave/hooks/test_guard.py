@@ -8,6 +8,9 @@ real project. Exit 1 when a case fails.
 """
 
 import ast
+import contextlib
+import io
+import itertools
 import json
 import os
 import re
@@ -727,6 +730,296 @@ def check_reading():
     finally:
         guard.shlex_commands = reading
     compare("splitter: a fault of the flat reading leaves the commands", (rendered(script), script.flat_from), (["flat: a 'b", "flat: rm -rf c"], 0))
+
+
+def check_folders(proj):
+    """The folder test answers what Path.relative_to does, for every form of a path."""
+
+    def below(path, folder):
+        try:
+            Path(path).relative_to(folder)
+        except ValueError:
+            return False
+        return True
+
+    folders = [*guard.PROTECTED_HOME_PATHS, *guard.SYSTEM_DIRS, *guard.TEMP_PREFIXES, HOME / ".claude", proj, "/", "", "a/b"]
+    wrong, inside, asked = [], 0, 0
+    for folder in folders:
+        f = str(folder)
+        forms = (f, f"{f}/", f"{f}//x", f"{f}/x", f"{f}y", f"{f}/../x", f"{f}/x/../..", f"{f}/.", f"{f}/./x", f"/{f}", f"//{f}/x", f.lstrip("/"), f.upper(), f[:-1])
+        for path in (*forms, "", ".", "..", "/", "//", "a", "a/b/c", "./a/b", "../a/b", "/..", "~"):
+            wanted = below(path, folder)
+            asked, inside = asked + 1, inside + wanted
+            found = {guard.under(path, folder), guard.under(Path(path), folder), guard.under_any(path, [guard.path_parts(folder)])}
+            if found != {wanted}:
+                wrong.append((path, f))
+    check("timing: the folder test answers what Path.relative_to does", not wrong and 0 < inside < asked, 0, str(wrong[:5]))
+
+
+def check_long_texts(tmp):
+    """A long text is judged well inside the hook's 20 seconds, as a short one of its kind is."""
+    top = tmp / "timing"
+    env = {"CLAUDE_PROJECT_DIR": str(top)}
+
+    def g(*args, cwd=top):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t.t", *args], cwd=cwd, capture_output=True, check=True)
+
+    def put(name, text="x\n"):
+        (top / name).parent.mkdir(parents=True, exist_ok=True)
+        (top / name).write_text(text)
+
+    def names(count, form="n{}"):
+        return " ".join(form.format(i) for i in range(count))
+
+    top.mkdir()
+    g("init", "-q", "-b", "main")
+    for name in ("kept", "changed", "gone", "d/changed"):
+        put(name)
+    g("add", "-A")
+    g("commit", "-q", "-m", "x")
+    hexes = " ".join(f"{i:04x}" for i in range(26000))
+    asks_commit = "Conclave rule [commit-approval]: git commit needs your explicit approval."
+    # each takes more than 10 seconds when every path or git command is asked about on its own
+    timed = (
+        ("many removal targets", f"rm -rf {hexes} /opt/x", {}, 2, "`rm` on `/opt/x` is outside the project directory."),
+        ("many removal targets inside the project", f"rm -rf {hexes}", {}, 0, ""),
+        ("many write targets", f"touch {hexes} {names(9000)} /etc/x", {}, 2, "[destructive-command]: writing to `/etc/x` under a system directory."),
+        ("many commit commands", "git commit -m x; " * 7500, {}, 0, asks_commit),
+        ("many pushes", "git push origin feature; " * 5000, {}, 0, "git push needs your explicit approval."),
+        ("a long git add", f"git add {names(18000)}", {}, 0, ""),
+        ("many git add commands", " ".join(f"git add n{i};" for i in range(9000)), {}, 0, ""),
+    )
+    # these are denied early, in a short time either way: they show the verdict and prove no bound
+    verdicts = (
+        ("a protected folder among many targets", f"rm -rf {names(5000)} ~/.ssh/k", {}, 2, "[read-secret-file]: `k` is a secret file"),
+        ("many commit commands from a subagent", "git commit -m x; " * 7500, {"agent_id": "a1"}, 2, "[subagent-no-git]"),
+    )
+    for kind, cases in (("judged in time", timed), ("verdict of a long text", verdicts)):
+        for label, text, extra, code, said in cases:
+            rc, out, err = run("pre", sh(text, top, **extra), env, timeout=10)
+            # what passes says nothing at all
+            check(f"timing: {kind}: {label}", rc == code and (said in out + err if said else not out + err), rc, out[:300] + err[:300])
+
+    # many commits are judged by what is staged, as one is
+    for rule, code, value in (("commit-secret", 2, f'k = "{AWS}"\n'), ("pii", 0, f"{REALMAIL}\n")):
+        put("src/held.py", value)
+        g("add", "src/held.py")
+        one, many = (run("pre", sh("git commit -m x; " * count, top), env, timeout=10) for count in (1, 2000))
+        check(f"timing: many commits over a staged [{rule}] value are judged as one", many == one and one[0] == code and f"[{rule}]" in one[1] + one[2] and "src/held.py" in one[1] + one[2], many[0], many[1][:300] + many[2][:300])
+        g("rm", "-q", "-f", "src/held.py")
+
+    # the files a long `git add` names are judged in the order of its words
+    for name in ("z.py", "b.py"):
+        put(name, f'k = "{AWS}"\n')
+    rc, out, err = run("pre", sh(f"git add {names(3000)} /opt/x z.py b.py", top), env, timeout=10)
+    check("timing: a long git add names the first file with a secret", rc == 2 and "[commit-secret]: `z.py` contains a secret-looking value" in err, rc, out + err)
+
+    # one process for many paths finds what one process for each finds, in the order of the paths
+    put("nest/s")
+    put("d/nest/s")
+    for name in ("nest", "d/nest"):
+        g("init", "-q", cwd=top / name)
+    for name in ("new", "d/new", "d/a b", "e/f/new", "d\u00e9", ".gitignore", "skipped/a", "br[1]", "in[1]/new"):
+        put(name, "skipped\n" if name == ".gitignore" else "y\n")
+    for name in ("changed", "d/changed"):
+        put(name, "y\n")
+    (top / "gone").unlink()
+    (tmp / "timing-link").symlink_to(top)
+    (tmp / "no-repo").mkdir()
+    words = [
+        "kept", "changed", "gone", "missing", "d", "d/", "./d", "d//new", "d/a b", "d/..", "d/../new", "e", "e/f/new", "d\u00e9", "d*", "n*", "?ew", "n*/", "br[1]", "[a-n]ew", "[!a]ew", "in[1]",
+        "nest", "nest/", "nest/s", "d/nest", "d/nest/s", "skipped/a", "..", "../x", "../timing/new", "/opt/x", "/etc/passwd", "/", str(top), f"{top}/new", f"{tmp}/timing-link/d", "z.py", "b.py", "",
+        ":new", ":/new", ":/d/new", ":/./new", ":(top)d", ":(literal)br[1]", ":(glob)d/*", ":(icase)NEW", ":!new", ":^d", ":!/d", ":(exclude)../x", ":(bogus)x", ":_x", ":-x", "::new",
+        ":!_x", ":/-x", ":^~x", ":/:new", ":!:new", "::/x", ":(top)/x", ":/:/etc", ":(literal,glob)new", "/d\u00e9", ":!n*", ":!nest", ":!nest/", ":!d/new", ":!d*", ":!gone", "n" * 140000,
+    ]  # fmt: skip
+    for where in (top, top / "d", top / "in[1]", top / ".git", tmp / "no-repo"):
+        cwd = str(where)
+        alone = {word: guard.ChangedFiles([], cwd).named(word) for word in words}
+        every = {name for listed in alone.values() for name in listed}
+        for label, commands in (("one command", [words]), ("backwards", [words[::-1]]), ("a command each", [[w] for w in words]), ("pairs", [words[i : i + 2] for i in range(0, len(words), 2)])):
+            for wanted in (every, {n for n in every if "new" in n}, {n for n in every if n.endswith("/")}, set()):
+                changed = guard.ChangedFiles([w for command in commands for w in command], cwd)
+                wrong = []
+                for command in commands:
+                    right = [n for w in command for n in alone[w] if n in wanted]
+                    found = list(changed.matching(command, wanted.__contains__))
+                    if found != right or set(itertools.chain(*changed.holding(command, wanted.__contains__))) != set(right):
+                        wrong.append((command[:3], found[:5], right[:5]))
+                check(f"timing: git answers for many paths as for each: {where.name}, {label}, {len(wanted)} files", not wrong, 0, str(wrong[:2]))
+
+    # a setting of git that changes what every path means is followed
+    os.environ["GIT_ICASE_PATHSPECS"] = "1"
+    guard.git_answer.cache_clear()
+    try:
+        command = ["NEW", "new", *(f"n{i}" for i in range(20))]
+        found = list(guard.ChangedFiles(command, str(top)).matching(command, bool))
+    finally:
+        del os.environ["GIT_ICASE_PATHSPECS"]
+        guard.git_answer.cache_clear()
+    check("timing: paths without regard to case are each found", found == ["new", "new"], 0, str(found))
+
+    # a file is looked at once, however many commands stage it
+    changed, looked = guard.ChangedFiles(["d"], str(top)), []
+    for _ in range(3):
+        list(changed.matching(["d"], looked.append))
+    check("timing: commands that stage the same files look at each once", looked and len(looked) == len(set(looked)), 0, str(looked))
+
+    # a question is put to git once, however many commands need its answer
+    asked = []
+    start = subprocess.run
+
+    def counted(args, **options):
+        asked.append(tuple(args))
+        return start(args, **options)
+
+    text = "git add n1 n2; git commit -m x; git commit -am x; git commit --amend -m x; git add n3; git push origin f; " * 20
+    guard.subprocess.run = counted
+    try:
+        with contextlib.redirect_stdout(io.StringIO()) as printed:
+            guard.mode_pre(sh(text, top / "d"))
+    finally:
+        guard.subprocess.run = start
+    check("timing: each question is put to git once", "git commit, git push needs" in printed.getvalue() and 5 < len(asked) == len(set(asked)), 0, printed.getvalue() + str([a for a in asked if asked.count(a) > 1][:3]))
+
+    def git_processes(text, cwd=top):
+        asked.clear()
+        guard.PENDING_ASK.clear()
+        guard.PENDING_PII.clear()
+        guard.git_answer.cache_clear()
+        guard.subprocess.run = counted
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as said, contextlib.redirect_stderr(said):
+                guard.mode_pre(sh(text, cwd))
+        except SystemExit:
+            pass
+        finally:
+            guard.subprocess.run = start
+        return len(asked), said.getvalue()
+
+    # a denial of the first `git add` waits for no question about the paths of a later one
+    count, said = git_processes("git add z.py; git add " + names(200, "'[c{}]hanged'"))
+    check("timing: a denied git add asks nothing about later commands", "`z.py` contains a secret-looking value" in said and count <= 5, count, said)
+    # words that git matches in a way of its own still take fewer processes than one each
+    forms = (("from the top", ":/top{}"), ("after a colon", ":colon{}"), ("with a bracket", "'[cx{}]hanged'"), ("that exclude", "':!z.py{}'"), ("with magic git refuses", ":_x{}"),
+             ("that exclude, with magic git refuses", "':!_x{}'"), ("from the top, with magic git refuses", ":/-x{}"), ("with two kinds of magic git refuses", "':(literal,glob)x{}'"),
+             ("after two colons", ":/:x{}"), ("from the root of the file system", "':(top)/none{}'"), ("outside, with an accent", "/\u00e9{}"))
+    for label, form in forms:
+        count, said = git_processes("git add " + names(200, form))
+        check(f"timing: 200 paths {label} do not start a git process each", 0 < count <= 40, count, said)
+    count, said = git_processes(f"git add {names(200)} {'x' * 140000}")
+    check("timing: a path too long for a process does not start a git process for each of the others", 0 < count <= 40, count, said)
+    for size, form in ((3, "'[!{}]hanged'"), (9, "'c{}*'"), (16, "'c{}*'"), (17, "'c{}*'")):
+        text = "; ".join("git add " + " ".join(form.format(i) for i in range(start, start + size)) for start in range(0, 100 * size, size))
+        count, said = git_processes(text)
+        check(f"timing: 100 commands of {size} patterns do not start a git process for each pattern", 0 < count <= 40, count, said)
+    # and a file that one of them stages is still found, and named as the command names it
+    for label, last in (("a pattern", "'[z].py'"), ("a pattern git alone can read", "'[!a].py'"), ("a path from the top", ":/z.py")):
+        count, said = git_processes("git add " + names(200, "'[cx{}]hanged'") + f" {last} b.py")
+        first = "b.py" if last == "'[!a].py'" else "z.py"
+        check(f"timing: a secret behind 200 patterns is found through {label}", f"`{first}` contains a secret-looking value" in said and count <= 40, count, said)
+    # a NUL is a character of a word like another, and no `git add` of everything
+    try:
+        _, said = git_processes("git add '\0' kept")
+    except ValueError as fault:  # no process takes it
+        said = str(fault)
+    check("timing: a NUL in a git add does not stand for every file", "null byte" in said and "z.py" not in said, 0, said)
+
+    # personal information only asks, so every path is judged: also then a path takes no process of its own
+    mails = tmp / "timing-pii"
+    (mails / "d").mkdir(parents=True)
+    g("init", "-q", cwd=mails)
+    for name in ("notes.txt", *(f"d/f{i}" for i in range(20))):
+        (mails / name).write_text(f"{REALMAIL}\n")
+    exclusions = (
+        ("200 paths", "git add " + names(200, "':!a{}'"), "d/f0 "),
+        ("200 commands", "; ".join(f"git add ':!a{i}'" for i in range(200)), "d/f0 "),
+        ("40 paths that leave out one folder", "git add " + " ".join(f"':!{'./' * i}d'" for i in range(40)), "notes.txt "),
+    )
+    for label, text, first in exclusions:
+        count, said = git_processes(text, mails)
+        check(f"timing: personal information behind exclusions is found in a few processes: {label}", f"information: {first}" in said and "[pii]" in said and count <= 25, count, said)
+    # what a folder holds is listed once, however many commands add it with another name
+    lists, listing = [], guard.listing
+    guard.listing = lambda entries, *cap: lists.append(len(entries)) or listing(entries, *cap)
+    try:
+        _, said = git_processes("; ".join(f"git add d n{i}" for i in range(50)), mails)
+    finally:
+        guard.listing = listing
+    check("timing: commands that stage the same personal information share its list", "d/f0 " in said and lists.count(20) == 1, lists.count(20), said)
+
+
+def check_answers_kept(tmp):
+    """What is worked out once for a long text is still the answer for each of its commands."""
+    top, bare = tmp / "timing-kept", tmp / "timing-bare"
+
+    def g(*args):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t.t", *args], cwd=top, capture_output=True, check=True)
+
+    def names(count):
+        return " ".join(f"n{i}" for i in range(count))
+
+    def judge(text, cwd=top, project=top, extra=None, **setting):
+        return run("pre", sh(text, cwd, **(extra or {})), {"CLAUDE_PROJECT_DIR": str(project), **setting}, timeout=10)
+
+    def verdict(label, answer, code, *said, lacks=()):
+        rc, out, err = answer
+        printed = out + err
+        ok = rc == code and all(s in printed for s in said) and not any(s in printed for s in lacks)
+        # what passes says nothing at all
+        check(f"timing: {label}", ok and bool(printed) == bool(said), rc, out[:300] + err[:300])
+
+    for folder in (top, bare):
+        folder.mkdir()
+    g("init", "-q", "-b", "main")
+    (top / ".env").write_text("A=1\n")
+    (top / "notes.txt").write_text("x\n")
+    g("add", "-f", ".env", "notes.txt")
+    g("commit", "-q", "-m", "x")
+    secret = f'k = "{AWS}"\n'
+    for folder in (top, bare):
+        (folder / "held.py").write_text(secret)
+
+    # `git commit` takes what is staged and `git commit -a` the changed files too: one is no answer for the other
+    (top / ".env").write_text("A=2\n")
+    plain, every = "git commit -m x; " * 300, "git commit -am x; "
+    verdict("many commits do not take an unstaged secret file", judge(plain), 0, "[commit-approval]", lacks=("[commit-secret]",))
+    verdict("a commit -a behind many commits takes it", judge(plain + every), 2, "[commit-secret]: `.env` is a secret file")
+    g("checkout", "-q", "--", ".env")
+
+    # a rule that is skipped does not end the scan for the next one
+    (top / "staged.py").write_text(f"{secret}# {REALMAIL}\n")
+    g("add", "staged.py")
+    one, many = (judge(every * count, CONCLAVE_ALLOW="commit-secret") for count in (1, 500))
+    verdict("a commit with a skipped rule is judged by the next", one, 0, "Conclave rule [pii]: the staged changes", "staged.py", "[commit-secret] skipped by CONCLAVE_ALLOW")
+    # one prompt for all of them, and the notice of the skipped rule for each
+    check("timing: many commits with a skipped rule are judged as one", many == (one[0], one[1], one[2] * 500), many[0], many[1][:300] + many[2][:300])
+    g("rm", "-q", "-f", "staged.py")
+
+    # each push is judged by its own target
+    pushes, default = "git push origin feature; " * 1000, "[protect-history]: pushing to the default branch `main`"
+    verdict("a push to the default branch behind many pushes", judge(pushes + "git push origin main"), 2, default)
+    verdict("a push of the current branch behind many pushes", judge(pushes + "git push"), 2, default)
+
+    # a folder whose name starts with that of a system folder is another one; the project need not exist
+    verdict("a project beside a system folder is no part of it", judge("mkdir /etcx/a /etcx/b/../c && rm -rf /etcx/a", bare, "/etcx"), 0)
+    verdict("a folder beside the project is outside it", judge("rm -rf /etcx/a /etcxy/b", bare, "/etcx"), 2, "[destructive-command]: `rm` on `/etcxy/b` is outside the project directory")
+    verdict("a path that leaves the project for a system folder", judge("mkdir /etcx/a /etcx/../etc/b", bare, "/etcx"), 2, "[destructive-command]: writing to `/etcx/../etc/b` under a system directory")
+
+    # git refuses every path here, or cannot run: the files are judged by the names of the command
+    missing, found = names(3000), "[commit-secret]: `held.py` contains a secret-looking value"
+    verdict("a long git add outside a repository", judge(f"git add {missing} held.py", bare, bare), 2, found)
+    verdict("a long git add without git", judge(f"git add {missing} held.py", PATH=str(bare)), 2, found)
+    verdict("a git add with a path outside the repository among others", judge("git add notes.txt /opt/x held.py"), 2, found)
+    verdict("a git add of a secret outside the repository", judge(f"git add notes.txt {bare}/held.py"), 2, f"[commit-secret]: `{bare}/held.py` contains a secret-looking value")
+    # and the command that is denied is the first one, though the paths of all are known by then
+    verdict("a removal before a git add of a secret", judge(f"git add {missing}; rm -rf /opt/x; git add held.py"), 2, "[destructive-command]: `rm` on `/opt/x`", lacks=("[commit-secret]",))
+
+    # the other long texts of this kind, and one from a subagent
+    outside = "[destructive-command]: `{}` on `/opt/x` is outside the project directory"
+    verdict("many removal targets from a subagent", judge(f"rm -rf {names(18000)} /opt/x", extra={"agent_id": "a1"}), 2, outside.format("rm"))
+    verdict("many targets of shred", judge(f"shred {names(18000)} /opt/x"), 2, outside.format("shred"))
+    verdict("many removal targets behind an unclosed quote", judge(f"echo 'x ; rm -rf {names(16000)} /opt/x"), 2, outside.format("rm"))
+    verdict("many directories to make", judge(f"mkdir {names(18000)}"), 0)
 
 
 def main():
@@ -3187,6 +3480,9 @@ def main():
         check("splitter: thousands of lines make one short ask in time", rc == 0 and "and 2995 more commands." in out and out.count("permissionDecision\"") == 1, rc, out + err)
 
         check_reading()
+        check_folders(proj)
+        check_long_texts(tmp)
+        check_answers_kept(tmp)
         check_register(tmp)
 
         shutil.rmtree(other, ignore_errors=True)

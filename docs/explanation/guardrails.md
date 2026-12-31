@@ -1,9 +1,9 @@
 # Guardrails (`hooks/`)
 
-`hooks/hooks.json` registers `hooks/guard.py` on PreToolUse (Bash, Read, Grep, Glob,
-Write, Edit, WebFetch), PostToolUse (Bash, Read, Grep), SubagentStop and Stop. A
-PreToolUse deny is exit code 2 with the reason on stderr: `Conclave guardrail [rule]:
-detail`. PostToolUse returns `updatedToolOutput` with secret-looking values redacted.
+`hooks/hooks.json` registers `hooks/launch.py`, which [starts `hooks/guard.py`](#starting-a-hook),
+on PreToolUse, PostToolUse, SubagentStop and Stop, for the tools listed under
+[Hook commands](../reference/guardrails.md#hook-commands). A PreToolUse deny is exit code 2
+with the reason on stderr: `Conclave guardrail [rule]: detail`. PostToolUse returns `updatedToolOutput` with secret-looking values redacted.
 Stop and SubagentStop return `decision: block` once (never when `stop_hook_active`).
 
 Facts the design rests on: a plugin cannot ship permission rules, so hooks are the only
@@ -70,6 +70,44 @@ Rules and overrides are listed in the [guardrail reference](../reference/guardra
 `CONCLAVE_ALLOW` refers to them. Adding a rule: a `check_*` function in `guard.py`, a
 `deny("<rule>", ...)` call with a reason that never contains the matched value, cases
 in `test_guard.py`, a row in that reference's table.
+
+## Starting a hook
+
+Every guarded tool call starts a new Python process, and Python keeps no bytecode cache for a
+file it runs as a script: run directly, `guard.py` is compiled again on each call, about half of
+the time a start takes. `launch.py` loads it as a module instead, so it is compiled once, into
+`hooks/__pycache__/`, and again when its size or modification time changes. That holds where
+the cache can be written: where it cannot, and no usable one is there, `guard.py` is compiled on
+every start, at the cost of a direct run. When the launcher
+was added, the median of 30 `pre` starts on one machine went from 117 ms to 55 ms. It hands the
+call to the `main()` of `guard.py`, so modes, input and answers are those of `guard.py`, and
+`python3 -I guard.py <mode>` still works.
+
+The cache must not decide whether a call is judged. An absent, outdated or unwritable one is
+handled by Python itself. A damaged one is not always: the hook can then end with an error, and
+such a hook blocks nothing. So the launcher falls back to the source:
+
+```mermaid
+flowchart TD
+    start["launch.py"] --> cached{"main() of guard.py loaded through the cache?"}
+    cached -->|yes| run["main()"]
+    cached -->|"no: an exception"| drop["remove the cache file"]
+    drop --> source{"loads from source, cache not read?"}
+    source -->|yes| run
+    source -->|no| error["Python traceback, exit 1"]
+```
+
+The fallback covers loading only; `main()` runs once, outside it.
+
+Python keeps no checksum of the code in a cache, so damage that still loads and runs is not
+detected. That code can answer differently from the source, end with an error or crash the
+interpreter, at each start, until the cache is deleted or `guard.py` changes. This gap is
+accepted: a checksum of the cached code would close it and is not built.
+
+A `guard.py` that cannot be compiled ends with Python's traceback and exit code 1, as a direct
+run does: the launcher adds no verdict of its own. When the body of `guard.py` itself raises,
+it has run twice before the error is reported. A traceback from such a failure, or from a
+`main()` that raises, also holds the launcher's frames, so its text differs from a direct run's.
 
 ## Reading a command text
 

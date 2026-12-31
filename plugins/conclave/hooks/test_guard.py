@@ -1,19 +1,25 @@
 #!/usr/bin/env python3
-"""Offline tests for guard.py: feeds hook JSON on stdin and checks the exit code.
+"""Offline tests for guard.py, started through launch.py as hooks.json does: feeds hook JSON on
+stdin and checks the exit code.
 
     python3 -I plugins/conclave/hooks/test_guard.py
 
 Builds a throwaway git repository with a bare remote for the git rules. Never touches a
-real project. Exit 1 when a case fails.
+real project. Exit 1 when a case fails. A case this machine cannot run is counted as
+skipped and listed with its reason.
 """
 
 import ast
 import contextlib
+import importlib.util
 import io
 import itertools
 import json
+import marshal
 import os
 import re
+import resource
+import shlex
 import shutil
 import subprocess
 import sys
@@ -22,6 +28,7 @@ import time
 from pathlib import Path
 
 GUARD = Path(__file__).resolve().parent / "guard.py"
+LAUNCH = GUARD.parent / "launch.py"
 # Same place in the repository and in an installed plugin; a proof names this file from the repository root.
 REGISTER = GUARD.parent.parent / "constitution" / "register.json"
 THIS_FILE = "plugins/conclave/hooks/test_guard.py"
@@ -30,6 +37,7 @@ import guard  # noqa: E402
 from guard import SAFE_HOME_USERS  # noqa: E402
 HOME = Path.home()
 FAILS = []
+SKIPS = []
 PASSES = 0
 
 # Example values only: shaped like real tokens so the patterns fire, invented for the test.
@@ -39,23 +47,28 @@ ANT = "sk-ant-" + "api03-abcdefghijklmnopqrstuvwxyz012345"
 PEM = "-----BEGIN RSA PRIVATE KEY-----\nMIIE...\n-----END RSA PRIVATE KEY-----"
 
 
-def run(mode, payload, env=None, cwd=None, timeout=None):
+def start_hook(script, mode, text, env=None, cwd=None, timeout=None):
+    """Start one hook script with text on stdin; a mode of None is no argument at all."""
     e = {**os.environ, "CONCLAVE_ALLOW": "", "CONCLAVE_ALLOWED_HOSTS": "api.allowed.test"}
     if env:
         e.update(env)
     try:
         r = subprocess.run(
-            [sys.executable, "-I", str(GUARD), mode],
-            input=json.dumps(payload),
+            [sys.executable, "-I", str(script), *([] if mode is None else [mode])],
+            input=text,
             capture_output=True,
             text=True,
             env=e,
-            cwd=cwd or payload.get("cwd"),
+            cwd=cwd,
             timeout=timeout,
         )
     except subprocess.TimeoutExpired:
         return -1, "", f"timed out after {timeout}s"
     return r.returncode, r.stdout, r.stderr
+
+
+def run(mode, payload, env=None, cwd=None, timeout=None):
+    return start_hook(LAUNCH, mode, json.dumps(payload), env, cwd or payload.get("cwd"), timeout)
 
 
 def expect(label, mode, payload, code, env=None, cwd=None, stdout_has=None, stdout_lacks=None):
@@ -1020,6 +1033,226 @@ def check_answers_kept(tmp):
     verdict("many targets of shred", judge(f"shred {names(18000)} /opt/x"), 2, outside.format("shred"))
     verdict("many removal targets behind an unclosed quote", judge(f"echo 'x ; rm -rf {names(16000)} /opt/x"), 2, outside.format("rm"))
     verdict("many directories to make", judge(f"mkdir {names(18000)}"), 0)
+
+
+def check_launcher(tmp):
+    """launch.py answers as a direct run of guard.py does, whatever the state of the bytecode cache.
+    Every start is made on copies in a folder of its own; the cache beside this file is not touched."""
+    top = tmp / "launcher"
+    proj = top / "proj"
+    proj.mkdir(parents=True)
+    env = {"CLAUDE_PROJECT_DIR": str(proj)}
+    refused = json.dumps(pre("Read", {"file_path": str(proj / ".env")}, proj))
+    whole = compile(GUARD.read_bytes(), str(GUARD), "exec", dont_inherit=True)
+
+    def copies(name, source=None):
+        """A folder with the launcher and guard.py, or a stand-in for guard.py with this source."""
+        folder = top / name
+        folder.mkdir()
+        shutil.copy(LAUNCH, folder)
+        if source is None:
+            shutil.copy(GUARD, folder)
+        else:
+            (folder / "guard.py").write_text(source)
+        return folder
+
+    def start(folder, script="launch.py", mode="pre", text=refused, cwd=proj):
+        return start_hook(folder / script, mode, text, env, cwd, timeout=45)
+
+    def cache_of(folder):
+        return Path(importlib.util.cache_from_source(str(folder / "guard.py")))
+
+    def header(folder):
+        """What a cache of the present guard.py starts with: magic number, flags, time, size."""
+        stat = (folder / "guard.py").stat()
+        return importlib.util.MAGIC_NUMBER + b"".join(n.to_bytes(4, "little") for n in (0, int(stat.st_mtime), stat.st_size))
+
+    def cached(folder):
+        """The code of a cache that Python would run for the present guard.py, else None."""
+        cache = cache_of(folder)
+        data = cache.read_bytes() if cache.is_file() else b""
+        if data[:16] != header(folder):
+            return None
+        try:
+            return marshal.loads(data[16:])
+        except (EOFError, ValueError, TypeError):
+            return None
+
+    def says(word):
+        return f"def main():\n    print({word!r})\n"
+
+    # A1: what the harness starts is the launcher of this folder, which run() starts too
+    events = json.loads((GUARD.parent / "hooks.json").read_text(encoding="utf-8"))["hooks"]
+    commands = [(event, hook["command"]) for event, groups in events.items() for group in groups for hook in group["hooks"]]
+    wanted = [(event, f'python3 -I "${{CLAUDE_PLUGIN_ROOT}}/hooks/launch.py" {mode}') for event, mode in (("PreToolUse", "pre"), ("PostToolUse", "post"), ("SubagentStop", "stop"), ("Stop", "stop"))]
+    check("launcher: the four commands of hooks.json start it", commands == wanted, 0, str(commands))
+    started = {shlex.split(command.replace("${CLAUDE_PLUGIN_ROOT}", str(GUARD.parent.parent)))[2] for _, command in commands}
+    check("launcher: the file that hooks.json starts is there", started == {str(LAUNCH)} and LAUNCH.is_file(), 0, str(started))
+    reach = [(event, group.get("matcher"), [hook.get("timeout") for hook in group["hooks"]]) for event, groups in events.items() for group in groups]
+    kept = [("PreToolUse", "Bash|Read|Grep|Glob|NotebookRead|Write|Edit|MultiEdit|NotebookEdit|WebFetch", [20]), ("PostToolUse", "Bash|Read|Grep", [10]), ("SubagentStop", None, [10]), ("Stop", None, [10])]
+    check("launcher: hooks.json calls it for the same tools, with the same time limits", reach == kept, 0, str(reach))
+
+    # A2: the same answers as a direct run
+    real = copies("real")
+    shown = {"hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_input": {"command": "ls"}, "tool_response": {"stdout": f"key {AWS}"}, "cwd": str(proj)}
+    for label, mode, text, code, said in (
+        ("an allowed call", "pre", json.dumps(sh("ls", proj)), 0, ""),
+        ("a denied call", "pre", refused, 2, "Conclave guardrail [read-secret-file]: "),
+        ("a call that asks", "pre", json.dumps(sh("git commit -m x", proj)), 0, "[commit-approval]"),
+        ("a redacted result", "post", json.dumps(shown), 0, "Conclave guardrail redacted 1 "),
+        ("a refused final message", "stop", json.dumps({"last_assistant_message": f"key {AWS}"}), 0, '"decision": "block"'),
+        ("input that is not JSON", "pre", "{", 0, "could not read hook input"),
+        ("no input at all", "pre", "", 0, "could not read hook input"),
+        ("a mode that does not exist", "other", refused, 0, ""),
+        ("a denied call without a mode", None, refused, 2, "Conclave guardrail [read-secret-file]: "),
+    ):
+        direct, launched = (start(real, script, mode, text) for script in ("guard.py", "launch.py"))
+        printed = launched[1] + launched[2]
+        check(f"launcher: answers as a direct run does: {label}", launched == direct and launched[0] == code and (said in printed if said else not printed), launched[0], printed)
+    direct, launched = (start(real, script, text="[]") for script in ("guard.py", "launch.py"))
+    check("launcher: input that main() fails on ends as in a direct run", launched[:2] == direct[:2] == (1, "") and launched[2].splitlines()[-1:] == direct[2].splitlines()[-1:] and launched[2].count("AttributeError: ") == 1, launched[0], launched[1] + launched[2])
+    odd = copies("a folder, d'\u00e9t\u00e9")
+    answers = [start(odd, script) for script in ("guard.py", "launch.py")]
+    check("launcher: a folder whose name has spaces, a quote and accents keeps the denial and gets a cache", answers[0] == answers[1] and answers[1][0] == 2 and cached(odd) is not None, answers[1][0], answers[1][1] + answers[1][2])
+    answer = start_hook("launch.py", "pre", refused, env, odd, timeout=45)
+    check("launcher: started by its bare name from its own folder keeps the denial", answer == answers[0], answer[0], answer[1] + answer[2])
+    # a dataclass looks its module up by name as the body runs
+    folder = copies("dataclass", "from __future__ import annotations\nfrom dataclasses import dataclass\n@dataclass\nclass Call:\n    count: int\ndef main():\n    print(Call(1))\nif __name__ == '__main__':\n    main()\n")
+    direct, launched = (start(folder, script) for script in ("guard.py", "launch.py"))
+    check("launcher: a guard.py that looks itself up among the loaded modules runs", launched == direct == (0, "Call(count=1)\n", ""), launched[0], launched[1] + launched[2])
+    folder = copies("context", "import sys\ndef main():\n    print(sys.argv[1:], sys.path)\nif __name__ == '__main__':\n    main()\n")
+    for mode in ("stop", None):
+        direct, launched = (start(folder, script, mode) for script in ("guard.py", "launch.py"))
+        check(f"launcher: leaves the arguments and the import path alone: {mode}", launched == direct and launched[1].startswith("['stop']" if mode else "[]"), launched[0], launched[1] + launched[2])
+
+    # A3: the first start writes the cache, the second runs from it
+    folder = copies("fresh")
+    rc, out, err = start(folder)
+    check("launcher: the first start writes a whole cache", rc == 2 and cached(folder) == whole, rc, out + err)
+    folder = copies("cached", says("the source"))
+    first = start(folder)
+    planted = compile(says("the cache"), "guard.py", "exec")
+    cache_of(folder).parent.mkdir(exist_ok=True)
+    cache_of(folder).write_bytes(header(folder) + marshal.dumps(planted))
+    second = start(folder)
+    check("launcher: the second start runs from the cache", (first, second) == ((0, "the source\n", ""), (0, "the cache\n", "")), second[0], str((first, second)))
+
+    # A4: a damaged cache costs time and no answer
+    folder = copies("damaged")
+    denial = start(folder, "guard.py")
+    good = header(folder) + marshal.dumps(whole)
+    fails_as_it_runs = good[:16] + marshal.dumps(whole.replace(co_names=tuple(f"{name}_" for name in whole.co_names)))
+    damages = (
+        ("empty", b""),
+        ("cut after its header", good[:16]),
+        ("cut in the middle", good[: len(good) // 2]),
+        # no type of value starts with this byte, so nothing is built from what follows
+        ("garbage after its header", good[:16] + b"\x01" * 1000),
+        ("a wrong magic number", bytes(4) + good[4:]),
+        # it reads as a code object, so only running it shows the damage: its names no longer exist
+        ("code that loads and fails as it runs", fails_as_it_runs),
+        ("code that runs and defines no main()", good[:16] + marshal.dumps(compile("", "guard.py", "exec"))),
+    )
+    cache_of(folder).parent.mkdir(exist_ok=True)
+    for label, data in damages:
+        cache_of(folder).write_bytes(data)
+        answer = start(folder)
+        check(f"launcher: a damaged cache keeps the denial and is replaced: {label}", answer == denial and answer[0] == 2 and "[read-secret-file]" in answer[2] and cached(folder) == whole, answer[0], answer[1] + answer[2])
+    for label, mode, text, said in (
+        ("a call that asks", "pre", json.dumps(sh("git commit -m x", proj)), "[commit-approval]"),
+        ("a redacted result", "post", json.dumps(shown), "Conclave guardrail redacted 1 "),
+        ("a refused final message", "stop", json.dumps({"last_assistant_message": f"key {AWS}"}), '"decision": "block"'),
+    ):
+        cache_of(folder).write_bytes(fails_as_it_runs)
+        direct, launched = (start(folder, script, mode, text) for script in ("guard.py", "launch.py"))
+        check(f"launcher: a damaged cache changes no other answer: {label}", launched == direct and launched[0] == 0 and launched[1].count(said) == 1 and cached(folder) == whole, launched[0], launched[1] + launched[2])
+    cache_of(folder).write_bytes(fails_as_it_runs)
+    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (0, hard))  # what a full disk does: no file can grow
+    try:
+        answer = start(folder)
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+    check("launcher: a damaged cache is removed where no new one can be written", answer == denial and not cache_of(folder).exists(), answer[0], answer[1] + answer[2])
+    # A disk that fills as the cache is written. Some versions of Python leave the part that fitted under
+    # the cache's name, so what is left is not judged: the start after it is.
+    folder = copies("filling")
+    resource.setrlimit(resource.RLIMIT_FSIZE, (len(good) // 2, hard))
+    try:
+        answers = [start(folder), start(folder)]
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+    answers.append(start(folder))
+    check("launcher: a cache cut as it was written keeps the denial, then is whole", answers == [denial] * 3 and cached(folder) == whole, answers[-1][0], str(answers))
+
+    # A5: a directory that cannot be written
+    folder = copies("no-folder")
+    cache_of(folder).parent.write_text("")  # a file in the place of the folder stops root as well
+    answer = start(folder)
+    check("launcher: a cache that has no folder keeps the denial", answer == denial and cache_of(folder).parent.is_file(), answer[0], answer[1] + answer[2])
+    folder = copies("folder-as-cache")
+    cache_of(folder).mkdir(parents=True)  # it can be neither read, removed as a file, nor replaced
+    answer = start(folder)
+    check("launcher: a folder in the place of the cache keeps the denial", answer == denial and [p.name for p in cache_of(folder).parent.iterdir()] == [cache_of(folder).name], answer[0], answer[1] + answer[2])
+    folder = copies("unreadable")
+    cache_of(folder).parent.mkdir()
+    cache_of(folder).write_bytes(fails_as_it_runs)
+    cache_of(folder).chmod(0)
+    label = "launcher: a cache that cannot be read keeps the denial and is replaced"
+    if os.access(cache_of(folder), os.R_OK):
+        skip(label, "this user, root for one, reads a file whatever its mode")
+    else:
+        answer = start(folder)
+        check(label, answer == denial and os.access(cache_of(folder), os.R_OK) and cached(folder) == whole, answer[0], answer[1] + answer[2])
+    folder, held, held_code = copies("read-only"), copies("held"), copies("held-code")
+    for place, body in ((held, b""), (held_code, fails_as_it_runs[16:])):
+        cache_of(place).parent.mkdir()
+        cache_of(place).write_bytes(header(place) + body)
+    for label, place, locked, left in (
+        ("a directory that cannot be written keeps the denial and gets no cache", folder, folder, None),
+        ("a damaged cache that cannot be removed keeps the denial", held, cache_of(held).parent, header(held)),
+        ("a cache that fails as it runs and cannot be removed keeps the denial", held_code, cache_of(held_code).parent, header(held_code) + fails_as_it_runs[16:]),
+    ):
+        locked.chmod(0o555)
+        try:
+            if os.access(locked, os.W_OK):
+                skip(f"launcher: {label}", "this user, root for one, writes to a directory whatever its mode")
+                continue
+            answer = start(place)
+            found = cache_of(place).read_bytes() if cache_of(place).exists() else None
+            check(f"launcher: {label}", answer == denial and found == left, answer[0], answer[1] + answer[2])
+        finally:
+            locked.chmod(0o755)
+
+    # A6: a changed guard.py is what runs, whether its size or its time tells
+    folder = copies("changed", says("one"))
+    source, answers = folder / "guard.py", [start(folder)]
+    stat = source.stat()
+    for word, later in (("two", 10), ("three", 10)):
+        source.write_text(says(word))
+        os.utime(source, (stat.st_atime, stat.st_mtime + later))
+        answers.append(start(folder))
+    check("launcher: a guard.py changed in time, then in size, is what runs", answers == [(0, f"{word}\n", "") for word in ("one", "two", "three")], 0, str(answers))
+
+    # A7: nothing is loaded but guard.py and the standard library
+    beside, elsewhere = copies("beside"), top / "elsewhere"
+    elsewhere.mkdir()
+    for label, folder, names, cwd in (("beside it", beside, ("json", "types"), proj), ("in the working directory", elsewhere, ("json", "types", "guard"), elsewhere)):
+        for name in names:
+            (folder / f"{name}.py").write_text(f"open({str(folder / 'imported')!r}, 'w').close()\nraise SystemExit(0)\n")
+        answer = start(beside if folder is beside else real, cwd=cwd)
+        check(f"launcher: a file named as a module {label} is not imported", answer == denial and not (folder / "imported").exists(), answer[0], answer[1] + answer[2])
+
+    # A8: an error of the source ends as it does in a direct run, and one of main() is met once
+    folder = copies("broken", "def main(:\n")
+    direct, launched = (start(folder, script) for script in ("guard.py", "launch.py"))
+    check("launcher: a guard.py that does not compile ends as a direct run does", launched[:2] == direct[:2] == (1, "") and launched[2].splitlines()[-1:] == direct[2].splitlines()[-1:] and launched[2].count("SyntaxError") == 1, launched[0], launched[1] + launched[2])
+    folder = copies("body", "raise ValueError('body')\n")
+    direct, launched = (start(folder, script) for script in ("guard.py", "launch.py"))
+    check("launcher: a guard.py whose body raises ends as a direct run does", launched[:2] == direct[:2] == (1, "") and launched[2].splitlines()[-1:] == direct[2].splitlines()[-1:] and launched[2].count("ValueError: body") == 1, launched[0], launched[1] + launched[2])
+    folder = copies("raises", "def main():\n    print('judged')\n    raise ValueError('once')\n")
+    rc, out, err = start(folder)
+    check("launcher: a main() that raises is run once", (rc, out) == (1, "judged\n") and err.count("ValueError: once") == 1, rc, out + err)
 
 
 def main():
@@ -3479,6 +3712,7 @@ def main():
         rc, out, err = run("pre", sh("\n".join(f'rm -f "$V{i}"' for i in range(3000)), proj), env, timeout=20)
         check("splitter: thousands of lines make one short ask in time", rc == 0 and "and 2995 more commands." in out and out.count("permissionDecision\"") == 1, rc, out + err)
 
+        check_launcher(tmp)
         check_reading()
         check_folders(proj)
         check_long_texts(tmp)
@@ -3487,7 +3721,9 @@ def main():
 
         shutil.rmtree(other, ignore_errors=True)
 
-    print(f"{PASSES} passed, {len(FAILS)} failed")
+    print(f"{PASSES} passed, {len(FAILS)} failed, {len(SKIPS)} skipped")
+    for skipped in SKIPS:
+        print("  SKIP", skipped)
     for f in FAILS:
         print("  FAIL", f)
     sys.exit(1 if FAILS else 0)
@@ -3499,6 +3735,10 @@ def check(label, ok, rc, out):
         PASSES += 1
     else:
         FAILS.append(f"{label}: rc={rc} out={out.strip()[:200]!r}")
+
+
+def skip(label, reason):
+    SKIPS.append(f"{label}: {reason}")
 
 
 def PASSES_inc():

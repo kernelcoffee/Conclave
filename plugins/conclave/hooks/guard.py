@@ -85,11 +85,12 @@ import re
 import shlex
 import subprocess
 import sys
-from collections.abc import Callable, Sequence
+import unicodedata
+from collections.abc import Callable, Iterator, Sequence
 from enum import StrEnum
 from functools import cache, cached_property, partial
 from pathlib import Path
-from typing import NoReturn
+from typing import NamedTuple, NoReturn
 
 # ---- configuration -----------------------------------------------------------
 ALLOW = {r.strip() for r in os.environ.get("CONCLAVE_ALLOW", "").split(",") if r.strip()}
@@ -1158,12 +1159,27 @@ def resolve(path, cwd):
 
 
 @cache
+def path_parts(path: str | os.PathLike[str]) -> tuple[str, ...]:
+    """The anchor of a path, empty for a relative one, then its names. normcase changes a path on
+    Windows only, where pathlib compares two paths without regard to case."""
+    p = Path(os.path.normcase(path))
+    return (p.anchor, *(p.parts[1:] if p.anchor else p.parts))
+
+
+def under_any(path: str | os.PathLike[str], folders: Sequence[tuple[str, ...]]) -> bool:
+    """Whether path is one of the folders, given as their parts, or below one. It answers what
+    Path.relative_to does, which is far too slow on a miss for a command with thousands of paths."""
+    parts = path_parts(path)
+    return any(parts[: len(folder)] == folder for folder in folders)
+
+
 def under(path, root):
-    try:
-        Path(path).relative_to(root)
-        return True
-    except ValueError:
-        return False
+    return under_any(path, (path_parts(root),))
+
+
+PROTECTED_HOME_PARTS = [path_parts(d) for d in PROTECTED_HOME_PATHS]
+SYSTEM_PARTS = [path_parts(d) for d in SYSTEM_DIRS]
+TEMP_PARTS = [path_parts(d) for d in TEMP_PREFIXES]
 
 
 @cache
@@ -1171,28 +1187,28 @@ def under_protected_home(path):
     p = Path(os.path.expanduser(str(path)))
     if not p.is_absolute():
         return False
-    return any(under(p, d) for d in PROTECTED_HOME_PATHS)
+    return under_any(p, PROTECTED_HOME_PARTS)
+
+
+@cache
+def resolved_folder(folder: str) -> Path:
+    return Path(folder).resolve()
 
 
 def is_temp(path, data):
-    p = Path(path)
-    for t in TEMP_PREFIXES:
-        if under(p, t):
-            return True
+    if under_any(path, TEMP_PARTS):
+        return True
     for key in ("scratchpad_dir",):
-        if data.get(key) and under(p, Path(data[key]).resolve()):
+        if data.get(key) and under(path, resolved_folder(data[key])):
             return True
     for env in ("TMPDIR", "TMP", "TEMP"):
-        if os.environ.get(env) and under(p, Path(os.environ[env]).resolve()):
+        if os.environ.get(env) and under(path, resolved_folder(os.environ[env])):
             return True
-    if under(p, HOME / ".claude"):
-        return True
-    return False
+    return under(path, HOME / ".claude")
 
 
 def project_dir(data):
-    root = os.environ.get("CLAUDE_PROJECT_DIR") or data.get("cwd") or os.getcwd()
-    return Path(root).resolve()
+    return resolved_folder(os.environ.get("CLAUDE_PROJECT_DIR") or data.get("cwd") or os.getcwd())
 
 
 def inside_project(path, data):
@@ -1201,6 +1217,13 @@ def inside_project(path, data):
 
 
 def git(args, cwd):
+    return git_answer(tuple(args), cwd)
+
+
+@cache
+def git_answer(args: tuple[str, ...], cwd: str) -> tuple[int, str]:
+    """The exit code and stdout of a git command, 1 and nothing when it cannot run. Kept for the length
+    of the call: the hook runs before the command it judges, so the repository does not change."""
     try:
         r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, errors="replace", timeout=15)
         return r.returncode, r.stdout
@@ -3745,8 +3768,9 @@ def check_outbound(data, op, toks, message=""):
             )
 
 
-def check_git(data, toks, message=""):
-    """message is the heredoc text that the command reads, as its commit or tag message."""
+def check_git(data, toks, staging, message=""):
+    """message is the heredoc text that the command reads, as its commit or tag message. staging is the
+    Staging of the whole call."""
     sub, args = git_parts(toks)
     if not sub:
         return
@@ -3783,7 +3807,7 @@ def check_git(data, toks, message=""):
             or any(re.match(r"^-[a-zA-Z]*a", f) for f in flags),
         )
     elif sub == "add":
-        scan_add(data, cwd, forms)
+        scan_add(data, forms, staging)
     elif sub == "push":
         check_push(cwd, flags, positional)
     elif sub == "reset" and any(f in ("--hard", "--merge") for f in flags):
@@ -3951,26 +3975,32 @@ def staged_secrets(cwd: str, added: dict[str, list[tuple[int, str]]]) -> list[st
 # Diff output in one shape whatever the user's config: no color or external driver, a/ and
 # b/ prefixes, raw paths. Run from the top of the work tree, diff.relative hides nothing.
 DIFF_FIXED = ["--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/"]
+RAW_NAMES = ["-c", "core.quotePath=false"]
 
 
-def scan_staged(data, cwd, include_unstaged=False):
+@cache
+def staged_secret_files(cwd: str, include_unstaged: bool) -> tuple[str, list[str]] | None:
+    """The top of the work tree and the secret files a commit would take; None when git cannot say."""
     rc, top = git(["rev-parse", "--show-toplevel"], cwd)
     if rc != 0:
-        return
-    cwd = top.rstrip("\n")
-    quote = ["-c", "core.quotePath=false"]
-    rc, names = git([*quote, "diff", "--cached", "--name-only", *DIFF_FIXED], cwd)
+        return None
+    top = top.rstrip("\n")
+    rc, names = git([*RAW_NAMES, "diff", "--cached", "--name-only", *DIFF_FIXED], top)
     if rc != 0:
-        return
+        return None
     listed = names.split()
     if include_unstaged:
-        listed += git([*quote, "diff", "--name-only", *DIFF_FIXED], cwd)[1].split()
-    for n in listed:
-        if is_secret_file(n):
-            deny("commit-secret", f"`{n}` is a secret file; unstage it (`git reset -- {n}`) and add it to .gitignore.")
-    rc, diff = git([*quote, "diff", "--cached", "-U0", *DIFF_FIXED] + (["HEAD"] if include_unstaged else []), cwd)
+        listed += git([*RAW_NAMES, "diff", "--name-only", *DIFF_FIXED], top)[1].split()
+    return top, [n for n in listed if is_secret_file(n)]
+
+
+@cache
+def staged_findings(top: str, include_unstaged: bool) -> tuple[str, str]:
+    """What the added lines of a commit hold: the files with secret-looking values, then those with
+    personal information, each as its reason lists them and empty when there is none."""
+    rc, diff = git([*RAW_NAMES, "diff", "--cached", "-U0", *DIFF_FIXED] + (["HEAD"] if include_unstaged else []), top)
     if rc != 0:
-        return
+        return "", ""
     current = ""
     lineno = 0
     in_header = False  # between `diff --git` and the first hunk, `+++ ` names the file
@@ -3987,52 +4017,575 @@ def scan_staged(data, cwd, include_unstaged=False):
         elif not in_header and line.startswith("+"):
             added.setdefault(current, []).append((lineno, line[1:]))
             lineno += 1
-    report = staged_secrets(cwd, added)
+    report = staged_secrets(top, added)
     pii_report = []
     for path, lines in added.items():
-        pii_report.extend(f"{path} ({kind})" for kind in staged_pii_kinds(cwd, path, lines))
-    if report:
+        pii_report.extend(f"{path} ({kind})" for kind in staged_pii_kinds(top, path, lines))
+    return ", ".join(sorted(set(report))[:5]), listing(pii_report)
+
+
+def scan_staged(data, cwd, include_unstaged=False):
+    """Judge what a commit would take. A text may hold thousands of commits: what they take is worked
+    out once and reported for each."""
+    staged = staged_secret_files(cwd, include_unstaged)
+    if staged is None:
+        return
+    top, secret_files = staged
+    for n in secret_files:
+        deny("commit-secret", f"`{n}` is a secret file; unstage it (`git reset -- {n}`) and add it to .gitignore.")
+    secrets, personal = staged_findings(top, include_unstaged)
+    if secrets:
         deny(
             "commit-secret",
-            f"the staged changes contain secret-looking values: {', '.join(sorted(set(report))[:5])}. Move them to an ignored file or an environment variable.",
+            f"the staged changes contain secret-looking values: {secrets}. Move them to an ignored file or an environment variable.",
         )
-    if pii_report:
-        report_pii(data, f"the staged changes contain personal or identifiable information: {listing(pii_report)}.")
+    if personal:
+        report_pii(data, f"the staged changes contain personal or identifiable information: {personal}.")
 
 
-def scan_add(data, cwd, args):
+FIND_ROOTS = ["rev-parse", "--show-toplevel", "--show-prefix"]
+LIST_CHANGED = ["ls-files", "-o", "-m", "--exclude-standard", "--"]
+WILDCARD = re.compile(r"[\\*?\[]")
+# A pathspec whose matches are told here as git tells them: its wildcards are `*`, `?` and a plain set.
+SIMPLE_PATHSPEC = re.compile(r"(?:[^\x00-\x1f\\\[]|\[[A-Za-z0-9]+\])+")
+# The magic that is read here: `:/`, `:!`, `:^`, which a second colon may end, and their long forms.
+SHORT_MAGIC = re.compile(r":([/!^]*)(:?)")
+LONG_MAGIC = re.compile(r":\(((?:top|exclude|literal|glob)(?:,(?:top|exclude|literal|glob))*)\)")
+# In short magic each of these is a magic of its own, and git refuses the ones it does not know.
+OTHER_MAGIC = frozenset("\"#%&',-;<=>@_`~")
+# A path that git accepts in every work tree and lists nothing for, and the exclusion that leaves nothing
+# out: every other exclusion lists a part of its files.
+NO_FILE = ":(top,literal).git"
+EXCLUDES_NOTHING = ":(top,exclude,literal).git"
+# Stands for the paths of a `git add` that stages everything; a word that starts with a dash is no path.
+EVERYTHING = "--all"
+# Bytes of paths given to one process; the systems the hook runs on take 1 MB or more.
+LONGEST_REQUEST = 200_000
+# The first paths of a call are asked about one by one, so that a denial among them comes early. The files
+# of a command are looked at in groups of paths, of this size first and then twice the last.
+FIRST_PATHS = 16
+# Fewer paths than this are asked about one by one: a file found among more takes a process or two more.
+SMALLEST_BATCH = 4
+# More patterns than this in one command are compared with the files that a check stops at, not with all.
+MANY_PATTERNS = 64
+# Files looked at for each path to learn that none of several paths has a finding: a process costs more.
+FILES_PER_PATH = 8
+
+
+def added_paths(args: list[str]) -> list[str]:
+    """The paths that the arguments of `git add` name, EVERYTHING alone when it stages everything."""
     paths = [a for a in args if not a.startswith("-")]
     everything = any(a in ("-A", "--all", "-u", "--update") for a in args) or any(p in (".", ":/", "./") for p in paths)
-    candidates = []
-    if everything or not paths:
-        rc, out = git(["status", "--porcelain", "--untracked-files=all"], cwd)
+    return [EVERYTHING] if everything or not paths else paths
+
+
+def in_chunks(paths: Sequence[str]) -> Iterator[Sequence[str]]:
+    start, size = 0, FIRST_PATHS
+    while start < len(paths):
+        yield paths[start : start + size]
+        start, size = start + size, size * 2
+
+
+class Kind(StrEnum):
+    """How a path can be asked about together with others."""
+
+    NAME = "name"  # it names a file or a folder
+    PATTERN = "pattern"  # it has wildcards, or lies in another repository
+    EXCLUSION = "exclusion"
+    REFUSED = "refused"
+    ALONE = "alone"
+
+
+class Pathspec(NamedTuple):
+    kind: Kind
+    # The path or pattern from the top of the work tree; empty when the files it matches are not told here.
+    place: str = ""
+    wild: bool = False  # place is a pattern
+    # What git is asked instead: the same words without wildcards, when a folder has that name.
+    instead: str = ""
+
+
+class ListedFiles:
+    """Lines of git, by the place of their files from the top of the work tree."""
+
+    def __init__(self, lines: list[str], top: str, base: str) -> None:
+        self.lines = lines
+        self.readable = True
+        self.plain = True  # git compares the bytes of other characters one by one
+        self.names: list[tuple[str, str]] = []  # with a slash at the end for the folder of another repository
+        self.files: set[str] = set()
+        self.below: dict[str, list[str]] = {}  # the lines of a file, or of the files in a folder
+        for line in lines:
+            bare = listed_path(line)
+            if bare is None:
+                self.readable = False
+                return
+            self.plain = self.plain and line.isascii() and bare == line
+            place = os.path.normpath(base + bare)[len(top) + 1 :]
+            if bare.endswith("/"):
+                self.names.append((f"{place}/", line))
+            else:
+                self.names.append((place, line))
+                self.files.add(place)
+            while place:
+                self.below.setdefault(place, []).append(line)
+                place = place.rpartition("/")[0]
+
+    def of(self, path: str, spec: Pathspec) -> list[str] | None:
+        """The lines that a path matches, None when they do not tell."""
+        if not self.lines:
+            return []
+        if not self.readable or not spec.place:
+            return None
+        own = self.below.get(spec.place, [])
+        if spec.wild:
+            if not self.plain:
+                return None
+            literal = set(own)
+            matches = re.compile(fnmatch.translate(spec.place)).match
+            return [line for name, line in self.names if matches(name) or line in literal]
+        if path.endswith("/") and spec.place in self.files:
+            return None  # `a/` matches a submodule `a` and no file `a`
+        return own
+
+
+class ChangedFiles:
+    """What git lists as changed or untracked for the paths that the `git add` commands of a call name.
+
+    A process per path takes the hook past its time limit, so one process is asked about many paths. Its
+    answer is what git lists for each of them, together; which path a file belongs to is worked out only
+    where a check needs it. The paths of later commands are asked about ahead of time only in the number
+    already asked, so they never hold up the denial of the command that is judged."""
+
+    def __init__(self, paths: list[str], cwd: str) -> None:
+        self.cwd = cwd
+        self.paths = list(dict.fromkeys(paths))
+        self.position = {path: i for i, path in enumerate(self.paths)}
+        self.asked: set[str] = set()
+        self.answers: dict[str, list[str]] = {}
+        # The number in answers_together of the lines that hold the files of a path, among those of others.
+        self.shared: dict[str, int] = {}
+        self.answers_together: list[list[str]] = []
+        self.holds: dict[tuple[int, Callable[[str], object]], bool] = {}
+        self.accepted: dict[tuple[str, Callable[[str], object]], tuple[str, ...]] = {}
+        self.unexcluded: dict[Callable[[str], object], ListedFiles] = {}
+        self.pathspecs: dict[str, Pathspec] = {}
+
+    def named(self, path: str) -> list[str]:
+        """The files git lists for path alone, or path itself when git refuses it."""
+        if path not in self.answers:
+            if path == EVERYTHING:
+                rc, out = git(["status", "--porcelain", "--untracked-files=all"], self.cwd)
+                lines = [line for line in out.splitlines() if line.strip()] if rc == 0 else []
+                self.answers[path] = [line[3:].split(" -> ")[-1] for line in lines]
+            else:
+                rc, out = git([*LIST_CHANGED, path], self.cwd)
+                self.answers[path] = out.split() if rc == 0 else [path]
+        return self.answers[path]
+
+    def matching(self, paths: Sequence[str], wanted: Callable[[str], object]) -> Iterator[str]:
+        """The files of paths that wanted accepts, in the order of the paths and as often as they are named."""
+        self.ask(paths)
+        for some in in_chunks(paths):  # a file found early is not held up by the files of the paths far behind
+            yield from self.search(some, wanted)
+
+    def ask(self, paths: Sequence[str]) -> None:
+        """Ask about the paths of one command, except where search does it: exclusions and many patterns."""
+        fresh = [path for path in dict.fromkeys(paths) if path not in self.asked]
+        before = len(self.asked)
+        self.asked.update(fresh)
+        if len(self.asked) <= FIRST_PATHS:
+            for path in fresh:
+                self.named(path)
+            return
+        kinds: dict[Kind, list[str]] = {}
+        for path in fresh:
+            kinds.setdefault(self.pathspec(path).kind, []).append(path)
+        for path in kinds.get(Kind.REFUSED, ()):
+            self.answers[path] = [path]
+        for path in kinds.get(Kind.ALONE, ()):
+            self.named(path)
+        exclusions = kinds.get(Kind.EXCLUSION, [])
+        if exclusions and self.named(EXCLUDES_NOTHING) == [EXCLUDES_NOTHING]:  # an index that git cannot read
+            self.answers.update((path, [path]) for path in exclusions)
+        names, patterns = kinds.get(Kind.NAME, []), kinds.get(Kind.PATTERN, [])
+        if names:
+            self.ask_together(self.with_later(names, Kind.NAME, before))
+        if 0 < len(patterns) <= MANY_PATTERNS:
+            self.ask_together(self.with_later(patterns, Kind.PATTERN, before))
+
+    def with_later(self, group: list[str], kind: Kind, most: int) -> list[str]:
+        """The group and the next paths of its kind, up to most in all."""
+        out = list(group)
+        for i in range(self.position.get(group[0], len(self.paths)), len(self.paths)):
+            if len(out) >= most:
+                break
+            path = self.paths[i]
+            if path not in self.asked and self.pathspec(path).kind is kind:
+                self.asked.add(path)
+                out.append(path)
+        return out
+
+    def ask_together(self, paths: list[str]) -> None:
+        if len(paths) < SMALLEST_BATCH:
+            return
+        listed = self.listed(paths)
+        for path, lines in self.owners(listed).items():
+            self.answers[path] = [name for line in lines for name in line.split()]
+        together = [line for lines, _ in listed for line in lines]
+        if len(together) <= FILES_PER_PATH * len(paths):
+            self.shared.update((path, len(self.answers_together)) for path in paths if path not in self.answers)
+            self.answers_together.append(together)
+
+    def unknown(self, paths: Sequence[str], wanted: Callable[[str], object]) -> list[str]:
+        """The paths without an answer, except where the lines they share with others hold no file that
+        wanted accepts."""
+        out = []
+        for path in dict.fromkeys(paths):
+            if path in self.answers:
+                continue
+            number = self.shared.get(path)
+            if number is not None and (number, wanted) not in self.holds:
+                names = (name for line in self.answers_together[number] for name in line.split())
+                self.holds[number, wanted] = any(map(wanted, names))
+            if number is None or self.holds[number, wanted]:
+                out.append(path)
+        return out
+
+    def search(self, paths: Sequence[str], wanted: Callable[[str], object]) -> Iterator[str]:
+        """matching, for paths that ask has seen."""
+        unknown = self.unknown(paths, wanted)
+        together = [path for path in unknown if self.pathspec(path).kind is not Kind.EXCLUSION]
+        found: dict[str, list[str]] = {}
+        if len(together) >= SMALLEST_BATCH:
+            found = self.owners(self.hits(together, wanted))
+            if any(path not in found and path not in self.answers for path in together):
+                half = len(paths) // 2
+                yield from self.search(paths[:half], wanted)
+                yield from self.search(paths[half:], wanted)
+                return
+        left = set(unknown).difference(found)
+        for path in paths:
+            if path in left or path in self.answers:
+                yield from self.accept(path, wanted)
+            else:
+                yield from (name for line in found.get(path, ()) for name in line.split() if wanted(name))
+
+    def holding(self, paths: Sequence[str], wanted: Callable[[str], object]) -> tuple[tuple[str, ...], ...]:
+        """The files of paths that wanted accepts, each at least once, in groups without an order."""
+        self.ask(paths)
+        groups, exclusions = [], []
+        for some in in_chunks(paths):  # those of matching, for which git has answered
+            unknown = self.unknown(some, wanted)
+            together = [path for path in unknown if self.pathspec(path).kind is not Kind.EXCLUSION]
+            exclusions += [path for path in unknown if self.pathspec(path).kind is Kind.EXCLUSION]
+            if len(together) >= SMALLEST_BATCH:
+                lines = [line for hits, _ in self.hits(together, wanted) for line in hits]
+                groups.append(tuple(name for line in lines for name in line.split() if wanted(name)))
+                together = []
+            groups += [self.every(path, wanted) for path in dict.fromkeys(some) if path in self.answers or path in together]
+        groups += self.not_excluded(exclusions, wanted)
+        return tuple(group for group in groups if group)
+
+    def not_excluded(self, exclusions: list[str], wanted: Callable[[str], object]) -> Iterator[tuple[str, ...]]:
+        """holding, for exclusions: of the files that wanted accepts, those that one of them leaves in."""
+        whole = self.every(EXCLUDES_NOTHING, wanted) if exclusions else ()
+        if not whole:
+            return
+        if wanted not in self.unexcluded:
+            lines = git([*LIST_CHANGED, EXCLUDES_NOTHING], self.cwd)[1].split("\n")
+            self.unexcluded[wanted] = ListedFiles([line for line in lines if any(map(wanted, line.split()))], *self.roots)
+        files = self.unexcluded[wanted]
+        rest = set(files.lines)
+        for path in exclusions:
+            if not rest:
+                break
+            left_out = files.of(path, self.pathspec(path))
+            if left_out is None:
+                left_in = self.every(path, wanted)
+                yield left_in
+                rest = {line for line in rest if not set(filter(wanted, line.split())).issubset(left_in)}
+            else:
+                rest.intersection_update(left_out)
+        if rest:
+            whole = tuple(name for line in files.lines if line not in rest for name in line.split() if wanted(name))
+        yield whole
+
+    def accept(self, path: str, wanted: Callable[[str], object]) -> Iterator[str]:
+        """The files of one path that wanted accepts; they are looked at once, however many commands name it."""
+        kept = self.accepted.get((path, wanted))
+        if kept is not None:
+            yield from kept
+            return
+        found = []
+        excludes = path not in self.answers and self.pathspec(path).kind is Kind.EXCLUSION
+        if not excludes or any(True for _ in self.accept(EXCLUDES_NOTHING, wanted)):
+            for name in self.named(path):
+                if wanted(name):
+                    found.append(name)
+                    yield name
+        self.accepted[path, wanted] = tuple(found)
+
+    def every(self, path: str, wanted: Callable[[str], object]) -> tuple[str, ...]:
+        return self.accepted.get((path, wanted)) or tuple(self.accept(path, wanted))
+
+    def hits(self, paths: list[str], wanted: Callable[[str], object]) -> list[tuple[list[str], list[str]]]:
+        """listed, with only the lines of the files that wanted accepts."""
+        listed = self.listed(paths)
+        return [([line for line in lines if any(map(wanted, line.split()))], group) for lines, group in listed]
+
+    def listed(self, paths: list[str]) -> list[tuple[list[str], list[str]]]:
+        """The lines git prints for names and patterns together, each time with the paths they are for.
+        A path that git refuses is left out and has its answer."""
+        # A repository inside this one is listed for the folder it is in, but not once another path of the
+        # same process may match below it: folders are asked about apart from the patterns.
+        specs = [(path, self.pathspec(path)) for path in paths]
+        names = [(path, spec.instead or path) for path, spec in specs if spec.kind is Kind.NAME or spec.instead]
+        patterns = [(path, path) for path, spec in specs if spec.kind is Kind.PATTERN]
+        out = []
+        for group in (names, patterns):
+            start = 0
+            while start < len(group):
+                end, size = start, 0
+                while end < len(group) and size < LONGEST_REQUEST:
+                    size += len(os.fsencode(group[end][1])) + 9  # its end and its pointer
+                    end += 1
+                out += self.printed(group[start:end])
+                start = end
+        return out
+
+    def printed(self, group: list[tuple[str, str]]) -> list[tuple[list[str], list[str]]]:
+        """listed, for one group of paths, each with the words that git is asked. One path that git refuses
+        makes the process fail for all, so the group is then split until that path is found."""
+        rc, out = git([*LIST_CHANGED, *(words for _, words in group)], self.cwd)
         if rc == 0:
-            candidates = [l[3:].split(" -> ")[-1] for l in out.splitlines() if l.strip()]
-    else:
-        for p in paths:
-            rc, out = git(["ls-files", "-o", "-m", "--exclude-standard", "--", p], cwd)
-            candidates.extend(out.split() if rc == 0 else [p])
-    for c in candidates:
-        if is_secret_file(c):
-            deny("commit-secret", f"`{c}` is a secret file; do not stage it, add it to .gitignore.")
-    texts = []
-    for c in candidates:
-        full = Path(cwd) / c
-        try:
-            if full.is_file() and full.stat().st_size <= MAX_SCAN_BYTES:
-                texts.append((c, full.read_text(errors="ignore")))
-        except OSError:
-            continue
-    for c, text in texts:
-        hits = find_secrets(text, text_kind(c, text))
-        if hits:
-            deny(
-                "commit-secret",
-                f"`{c}` contains a secret-looking value ({hits[0][0]}, line {hits[0][1]}); do not stage it.",
-            )
-    pii_report = [f"{c} ({kind})" for c, text in texts for kind, _ in find_file_pii(c, text, cwd)]
-    if pii_report:
-        report_pii(data, f"the files to stage contain personal or identifiable information: {listing(pii_report)}.")
+            return [([line for line in out.split("\n") if line], [path for path, _ in group])]
+        if len(group) == 1 or git([*LIST_CHANGED, NO_FILE], self.cwd)[0] != 0:  # an index that git cannot read
+            self.answers.update((path, [path]) for path, _ in group)
+            return []
+        half = len(group) // 2
+        return self.printed(group[:half]) + self.printed(group[half:])
+
+    def owners(self, listed: list[tuple[list[str], list[str]]]) -> dict[str, list[str]]:
+        """The lines of each path among those listed for several; a path is left out when the lines do
+        not tell."""
+        out: dict[str, list[str]] = {}
+        untold: set[str] = set()
+        for lines, paths in listed:
+            files = ListedFiles(lines, *self.roots)
+            told = {path: own for path in paths if (own := files.of(path, self.pathspec(path))) is not None}
+            if len(told) == len(paths) and len({line for own in told.values() for line in own}) < len(set(lines)):
+                told = {}  # git matches in a way that is not known here
+            untold.update(path for path in paths if path not in told)
+            for path, own in told.items():
+                out.setdefault(path, []).extend(own)
+        return {path: own for path, own in out.items() if path not in untold}
+
+    def pathspec(self, path: str) -> Pathspec:
+        if path not in self.pathspecs:
+            self.pathspecs[path] = self.read_pathspec(path)
+        return self.pathspecs[path]
+
+    def read_pathspec(self, path: str) -> Pathspec:
+        alone, refused = Pathspec(Kind.ALONE), Pathspec(Kind.REFUSED)
+        if not path or path == EVERYTHING or not passable(path) or self.read_otherwise:
+            return alone
+        if not self.in_work_tree:
+            return refused
+        top, base = self.roots
+        if not top:
+            return alone
+        rest, magic = path, set[str]()
+        if path.startswith(":"):
+            read = LONG_MAGIC.match(path) or SHORT_MAGIC.match(path)
+            rest = path[read.end() :]
+            magic = set(read[1].split(",") if read.re is LONG_MAGIC else read[1])
+            if read.re is SHORT_MAGIC and path.startswith(":("):
+                return alone
+            if read.re is SHORT_MAGIC and not read[2] and rest[:1] in OTHER_MAGIC:
+                return alone if git([*LIST_CHANGED, f":{rest[0]}x"], self.cwd)[0] == 0 else refused
+            if {"literal", "glob"} <= magic:
+                return refused
+        exclusion, literal = bool(magic & {"!", "^", "exclude"}), "literal" in magic
+        if not rest and not exclusion:
+            return alone
+        if not magic & {"/", "top"}:
+            full = self.full(rest, top, base)
+            if full is None:
+                return refused
+            if full != top and not full.startswith(f"{top}/"):
+                return alone  # git may refuse it
+        elif rest.startswith("/") and not exclusion:
+            # git looks for this one from the root of the file system, where it fails or lists what it finds
+            if os.path.lexists(rest) or (WILDCARD.search(rest) and not literal):
+                return alone
+            return Pathspec(Kind.NAME, rest, instead=NO_FILE)
+        else:
+            full, base = f"{top}/{rest}", ""  # git takes it as it is written
+        place = full[len(top) + 1 :]
+        # In a folder whose name has a wildcard git takes every name for a pattern, though it matches
+        # that folder as it is written.
+        in_wild_folder = not rest.startswith("/") and WILDCARD.search(base[len(top) + 1 :])
+        pattern = not literal and WILDCARD.search(place)
+        wild = bool(pattern and (not in_wild_folder or WILDCARD.search(rest)))
+        nested = in_repository_below(full, top)
+        instead = f":(top,literal){place}" if pattern and is_folder(full) and not nested else ""
+        kind = Kind.EXCLUSION if exclusion else Kind.PATTERN if pattern or nested else Kind.NAME
+        untold = instead or rest.rpartition("/")[2] in (".", "..") or "glob" in magic
+        # `a*/` matches folders of other repositories only
+        if wild and (in_wild_folder or rest.endswith("/") or not SIMPLE_PATHSPEC.fullmatch(place)):
+            untold = True
+        return Pathspec(kind, instead=instead) if untold else Pathspec(kind, place.rstrip("/"), wild)
+
+    @cached_property
+    def read_otherwise(self) -> bool:
+        """Whether the environment changes what every pathspec means to git."""
+        for name in ("GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"):
+            if os.environ.get(name):
+                return True
+        return False
+
+    @cached_property
+    def in_work_tree(self) -> bool:
+        """Whether git finds a work tree; without one it refuses every path."""
+        return git(FIND_ROOTS, self.cwd)[0] == 0
+
+    @cached_property
+    def roots(self) -> tuple[str, str]:
+        """The top of the work tree and the folder a relative path starts from, both empty when they
+        cannot be read."""
+        found = git(FIND_ROOTS, self.cwd)[1].split("\n")
+        if len(found) != 3 or not found[0].startswith("/"):
+            return "", ""
+        top = found[0].rstrip("/")
+        return top, f"{top}/{found[1]}"
+
+    def full(self, path: str, top: str, base: str) -> str | None:
+        """The path from `/` with its place in the work tree, found as git finds it: an absolute path may
+        reach the top through links. None when git is sure to refuse it as outside the work tree."""
+        if not path.startswith("/"):
+            place = os.path.normpath(base[len(top) + 1 :] + path)
+            # also when it comes back into the work tree after leaving it
+            return None if f"{place}/".startswith("../") else os.path.normpath(f"{top}/{place}")
+        full = "/" + os.path.normpath(path).lstrip("/")
+        if f"{full}/".startswith(f"{top}/"):
+            return full
+        for folder in (*folders_above(full, 1), full):
+            real = real_path(folder)
+            if real == top:
+                return top + full[len(folder) :]
+            if spelling(real) == spelling(top):
+                return full  # the same folder where the file system ignores case or the form of an accent
+        return None
+
+
+@cache
+def spelling(path: str) -> str:
+    """A path without its case and the form of its accents."""
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", path).casefold())
+
+
+def in_repository_below(full: str, top: str) -> bool:
+    """Whether a folder between the top and the path is a repository of its own, or may be one."""
+    return any(os.path.exists(f"{folder}/.git") for folder in folders_above(full, len(top) + 1))
+
+
+def listed_path(line: str) -> str | None:
+    """The path of a line of git, which writes some characters as escapes between quotes; None when it
+    cannot be read back."""
+    if "\ufffd" in line:  # stands for bytes that are no text
+        return None
+    if not line.startswith('"'):
+        return line
+    try:
+        return line[1:-1].encode("ascii").decode("unicode_escape").encode("latin-1").decode(errors="surrogateescape")
+    except UnicodeError:
+        return None
+
+
+@cache
+def is_folder(path: str) -> bool:
+    return os.path.isdir(path)
+
+
+def folders_above(path: str, start: int) -> Iterator[str]:
+    """The folders on the way to a path, from its first slash after start, as far as they exist."""
+    end = path.find("/", start)
+    while end > 0 and is_folder(path[:end]):
+        yield path[:end]
+        end = path.find("/", end + 1)
+
+
+@cache
+def real_path(path: str) -> str:
+    return os.path.realpath(path)
+
+
+def passable(path: str) -> bool:
+    """Whether a process can be given the path as an argument."""
+    try:
+        return b"\0" not in os.fsencode(path)
+    except UnicodeEncodeError:
+        return False
+
+
+def text_to_stage(cwd: str, name: str) -> str | None:
+    full = Path(cwd) / name
+    try:
+        if full.is_file() and full.stat().st_size <= MAX_SCAN_BYTES:
+            return full.read_text(errors="ignore")
+    except OSError:
+        return None
+    return None
+
+
+@cache
+def secret_to_stage(cwd: str, name: str) -> tuple[str, int] | None:
+    """The first secret-looking value of a file to stage, as its kind and line."""
+    text = text_to_stage(cwd, name)
+    return next(iter(find_secrets(text, text_kind(name, text))), None) if text else None
+
+
+@cache
+def pii_to_stage(cwd: str, name: str) -> list[str]:
+    text = text_to_stage(cwd, name)
+    return sorted({kind for kind, _ in find_file_pii(name, text, cwd)}) if text else []
+
+
+class Staging:
+    """What the `git add` commands of a call would stage. A text may hold thousands of them."""
+
+    def __init__(self, paths: list[str], cwd: str) -> None:
+        self.cwd = cwd
+        self.changed = ChangedFiles(paths, cwd)
+        self.holds_secret = partial(secret_to_stage, cwd)
+        self.holds_pii = partial(pii_to_stage, cwd)
+
+    def secrets(self, paths: Sequence[str]) -> Iterator[str]:
+        """The reason of each secret file and of each file with a secret-looking value, in this order."""
+        for name in self.changed.matching(paths, is_secret_file):
+            yield f"`{name}` is a secret file; do not stage it, add it to .gitignore."
+        for name in self.changed.matching(paths, self.holds_secret):
+            kind, line = self.holds_secret(name)
+            yield f"`{name}` contains a secret-looking value ({kind}, line {line}); do not stage it."
+
+    def personal(self, paths: Sequence[str]) -> str:
+        return pii_listing(self.cwd, self.changed.holding(paths, self.holds_pii))
+
+
+@cache
+def pii_listing(cwd: str, groups: tuple[tuple[str, ...], ...]) -> str:
+    """The files of the groups as a reason lists them. Commands that stage the same files share it."""
+    return listing([f"{name} ({kind})" for names in groups for name in names for kind in pii_to_stage(cwd, name)])
+
+
+def scan_add(data, args, staging: Staging):
+    paths = added_paths(args)
+    for reason in staging.secrets(paths):
+        deny("commit-secret", reason)
+    personal = staging.personal(paths)
+    if personal:
+        report_pii(data, f"the files to stage contain personal or identifiable information: {personal}.")
 
 
 RM_LIKE = {"rm", "shred", "unlink", "rmdir"}
@@ -4392,7 +4945,7 @@ def check_scope_bash(data, toks):
                 f"writing to `{named_word(t)}`, a credential or machine-configuration path in the home directory.",
             )
         p = resolve(t, cwd)
-        if any(under(p, s) for s in SYSTEM_DIRS):
+        if under_any(p, SYSTEM_PARTS):
             deny("destructive-command", f"writing to `{named_word(t)}` under a system directory.")
         if not inside_project(t, data):
             deny(
@@ -4525,6 +5078,23 @@ def shell_assignments(commands: list[Command]) -> list[str]:
     return out
 
 
+def readings(toks: list[str]) -> list[list[str]]:
+    """The words of a command and, when an `echo` stands between backticks in it, the words with those
+    of the `echo` in its place."""
+    printed = [w for tok in toks[1:] for w in getattr(tok, "printed", ()) or (tok,)]
+    return [toks, toks[:1] + printed] if printed != toks[1:] else [toks]
+
+
+def paths_to_add(commands: list[list[str]]) -> list[str]:
+    """The paths that the `git add` commands among these name."""
+    out: list[str] = []
+    for words in commands:
+        sub, args = git_parts(words)
+        if sub == "add":
+            out += added_paths([path_form(a) for a in args])
+    return out
+
+
 def check_bash(data):
     cmd = data["tool_input"].get("command") or ""
     if not cmd.strip():
@@ -4578,13 +5148,16 @@ def check_bash(data):
     for name, phits in written_pii(script.bodies, data.get("cwd")):
         report_pii(data, pii_detail(f"the heredoc text for `{name}`", phits))
     env_hint = any(name in script.uncommented for name in ("activate", "venv", "VIRTUAL_ENV"))
-    for command, toks in judged:
+    read = [(command, readings(toks)) for command, toks in judged]
+    # own_words: the denial that command_words makes keeps its place in the order of the checks
+    whole = [own_words(command.words) + command.body for command in script.whole]
+    named = paths_to_add([words for _, both in read for words in both] + whole)
+    staging = Staging(named, data.get("cwd") or os.getcwd())
+    for command, both in read:
         op = "|" if command.piped else command.op
-        printed = [w for tok in toks[1:] for w in getattr(tok, "printed", ()) or (tok,)]
-        # with the words of an `echo` between backticks in its place as well, when there is one
-        for words in (toks, toks[:1] + printed) if printed != toks[1:] else (toks,):
+        for words in both:
             check_outbound(data, op, words, command.message)
-            check_git(data, words, command.message)
+            check_git(data, words, staging, command.message)
             check_gh(data, words, command.message)
             # the pipe of a compound runs only in a shell that takes its script from there
             check_destructive(data, op if command.piped and reads_pipe(command, words) else command.op, words, env_hint)
@@ -4592,7 +5165,7 @@ def check_bash(data):
     for command in script.whole:
         toks = command_words(command)
         check_outbound(data, "|" if command.piped else command.op, toks)
-        check_git(data, toks)
+        check_git(data, toks, staging)
         check_gh(data, toks)
     check_unread_targets(data, script, judged)
 
@@ -4632,7 +5205,7 @@ def check_write(data):
                 "destructive-command", f"`{path}` is a credential or machine-configuration path in the home directory."
             )
         p = resolve(path, data.get("cwd") or os.getcwd())
-        if any(under(p, s) for s in SYSTEM_DIRS):
+        if under_any(p, SYSTEM_PARTS):
             deny("destructive-command", f"`{path}` is under a system directory.")
         if not inside_project(path, data):
             deny(

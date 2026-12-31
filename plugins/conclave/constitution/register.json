@@ -17,6 +17,14 @@
         },
         {
           "limit": "A path is judged as it is written and a symbolic link is not followed, so a link with an ordinary name that leads to a credential file is read or written like any other file."
+        },
+        {
+          "limit": "In an extended pattern a negated group `!( )` names no file, because it stands for every other name. A credential file that a doubled negation ends up naming is therefore not seen: `cat !(!(.env))` passes.",
+          "test": "splitter: a secret file named by a doubled negation is not seen"
+        },
+        {
+          "limit": "A word that holds unquoted substitutions is judged whole and again as the text behind its last substitution, so a credential file name with a substitution glued in front of it and another behind it is not seen: `cat $(x).env.$(y)` passes, while `cat $(x).env`, `cat .env.$(y)` and, with a slash before the name, `cat $(x)/.env.$(y)` are denied.",
+          "test": "splitter: a secret file named between two substitutions is not seen"
         }
       ],
       "runs_when": "On every matching tool call of the main session and of every subagent, whether or not a Conclave task runs.",
@@ -98,8 +106,12 @@
           "limit": "A request made from a script or through a tool the hooks do not match is not seen."
         },
         {
-          "limit": "A download that carries no literal credential is not judged, whatever its host.",
+          "limit": "A download that carries no literal credential and reads no pipe is not judged, whatever its host.",
           "test": "curl get docs"
+        },
+        {
+          "limit": "A request written directly in a pipe, or in a loop, group or subshell that reads one, is judged as sending data, although it may only download: `cat urls.txt | while read u; do curl -O files.test/a; done` is denied for a host outside the allowed ones, also when the request takes its own input from a file. A request inside a substitution or a `bash -c` in such a loop is not judged so, and passes.",
+          "test": "splitter: a download that reads a pipe is judged as sending"
         }
       ],
       "runs_when": "On every matching tool call of the main session and of every subagent, whether or not a Conclave task runs.",
@@ -202,6 +214,14 @@
         },
         {
           "limit": "A publishing request made through the raw request command of the hosting service's command line raises no prompt in the main session."
+        },
+        {
+          "limit": "A commit inside a heredoc body fed to another program, such as `python3 - <<'EOF'`, raises no prompt, nor does one behind a call of a function the text does not define.",
+          "test": "splitter: a commit in a body fed to another program raises no prompt"
+        },
+        {
+          "limit": "A commit, a push or a tag made by a script file or by another program raises no prompt. Among the other forms that raise none are one run through `xargs`, `find -exec` or `trap`; one behind a wrapper option whose value is a separate word, as in `nice -n 5 git commit`, `env -u NAME git commit` and `sudo -u NAME git commit`; and one in a here-string fed to a shell, a heredoc body given to `.` or `source` through `/dev/stdin`, and a script nested more than three levels deep. The limits of the `destructive-command` row on how a command text is read hold for this rule too.",
+          "test": "splitter: a commit behind a wrapper option raises no prompt"
         }
       ],
       "runs_when": "On every matching tool call of the main session and of every subagent, whether or not a Conclave task runs.",
@@ -233,7 +253,16 @@
           "limit": "Publishing a package or a container image, with a package manager or a container tool, is not denied."
         },
         {
-          "limit": "A commit made by a script the subagent runs is not seen; test fixtures that build a throwaway repository rely on it."
+          "limit": "A commit made by a script file the subagent runs, or by another program, is not seen; test fixtures that build a throwaway repository rely on it. A `git commit` written in the call itself, on a later line, after a shell keyword, inside a substitution or in a heredoc body fed to a shell, is denied like one written first.",
+          "test": "splitter: a subagent commit on a later line is denied"
+        },
+        {
+          "limit": "Among the other forms not seen are a commit, a push or a tag run through `xargs`, `find -exec` or `trap`; one behind a wrapper option whose value is a separate word, as in `nice -n 5 git commit`, `env -u NAME git commit` and `sudo -u NAME git commit`; and one in a here-string fed to a shell, a heredoc body given to `.` or `source` through `/dev/stdin`, and a script nested more than three levels deep. The limits of the `destructive-command` row on how a command text is read hold for this rule too.",
+          "test": "splitter: a commit behind a wrapper option is not seen"
+        },
+        {
+          "limit": "A commit inside a heredoc body fed to another program, such as `python3 - <<'EOF'`, is not seen, nor is one behind a call of a function the text does not define.",
+          "test": "splitter: a commit in a body fed to another program is not seen"
         }
       ],
       "runs_when": "On every matching tool call of the main session and of every subagent, whether or not a Conclave task runs.",
@@ -288,7 +317,7 @@
       "check": "destructive-command",
       "kind": "hook",
       "article": "no-destruction",
-      "inspects": "Shell commands and file writes that reach past the project or cannot be undone: a deletion of the project, its git directory or anything outside it, `git clean -f`, `git stash drop` and `clear`, a checkout or restore that names the whole tree (`.`, `./`, `:/` or `*`), `su`, global installs, the global git configuration, a recursive change of permissions or owner on the project root, the home directory or a path outside the project (for the paths it judges, see the limits), mode `777` written that way, raw devices, text piped into a shell, and writes to system directories or to protected configuration in the home directory. It also denies an inline `CONCLAVE_*` assignment written in front of a command. The hook denies the call.",
+      "inspects": "Shell commands and file writes that reach past the project or cannot be undone: a deletion of the project, its git directory or anything outside it, `git clean -f`, `git stash drop` and `clear`, a checkout or restore that names the whole tree (`.`, `./`, `:/` or `*`), `su`, global installs, the global git configuration, a recursive change of permissions or owner on the project root, the home directory or a path outside the project (for the paths it judges, see the limits), mode `777` written that way, raw devices, text piped into a shell, and writes to system directories or to protected configuration in the home directory. It also denies an inline `CONCLAVE_*` assignment written in front of a command. In a removal and in a recursive change of permissions or owner, a target is judged as it is written, then with `$HOME`, `$PWD` and the temporary-directory variables replaced by the paths the hook itself trusts. The hook denies the call, with one exception: a target of these commands that the check reaches and cannot read (see the limits) raises a permission prompt in the main session and is denied from a subagent, which cannot carry the prompt. A target whose written part is already a violation, as in `rm -rf /srv/$X`, stays a denial, and any denial in the same call wins over the prompt. A target cannot be read when the word still holds a `$`, a backtick or a process substitution; when it holds a replaced variable between quotes the parser could not pair, or inside or after an opening brace in the same word; when the value that replaces the variable holds whitespace or one of `*`, `?` and `[`, which the shell splits or matches against files outside quotes, and the check no longer sees whether the word was quoted; or when the replaced path is longer than 4096 characters.",
       "does_not_see": [
         {
           "limit": "It parses the text of one call, so a command or a text written in a form the parser does not recognise passes: it is a tripwire against mistakes, not a boundary."
@@ -300,7 +329,110 @@
           "limit": "A write to the harness's own settings files is not denied, from a subagent either, although a setting there can carry an override into a later session."
         },
         {
-          "limit": "A deletion made by a script or by a program other than the shell's removal commands is not seen."
+          "limit": "A deletion made by a script or by a program other than the shell's removal commands is not seen, nor is a removal command run through `find -exec` or `xargs`: `find . -exec rm -rf /opt/x {} +` and `xargs rm -rf /opt/x` pass."
+        },
+        {
+          "limit": "Only `$HOME`, `$PWD`, `$TMPDIR`, `$TMP` and `$TEMP`, written so or between braces, are replaced: by the home directory and the temporary directories of the hook's own environment and by the directory the call is made from, not by what the shell that runs the command holds. Where the two differ, the path judged is not the one removed. A temporary-directory variable the hook does not hold as an absolute path is not replaced, and its target cannot be read.",
+          "test": "rm variable: a temp variable is read from the hook's environment"
+        },
+        {
+          "limit": "A `cd` in the same text is not followed, for a relative path and for `$PWD` alike: `cd /opt && rm -rf $PWD/x` passes, and `cd build && rm -rf $PWD` is denied as the project root.",
+          "test": "rm variable: a cd before the removal is not followed"
+        },
+        {
+          "limit": "An assignment to one of those names, `NAME=`, `NAME+=` or `${NAME:=value}`, anywhere in the text outside a comment withdraws the trust, and so does a reference to one of those names with a quote or a backslash inside it, as in `$P'W'D`: a target that holds the name then cannot be read. Other ways of setting or clearing it, such as `export NAME` without a value, `read NAME`, `unset NAME`, `printf -v NAME`, a `for NAME in` loop or an assignment whose name is quoted, as in `export TMP'DIR'=/x`, do not withdraw the trust: the target is still judged by the hook's value.",
+          "test": "rm variable: unset does not withdraw the trust"
+        },
+        {
+          "limit": "Nothing is followed. A target that is a variable assigned in the same text, the variable of a `for` loop or the result of `mktemp` cannot be read: it prompts in the main session and is denied from a subagent, as in `for f in a b; do rm -f \"$f\"; done` or `tmp=$(mktemp -d); rm -rf \"$tmp\"`. For the same reason a loop over `/` and `/opt` that removes its variable prompts and is not denied for `/`.",
+          "test": "splitter: a loop variable is not followed"
+        },
+        {
+          "limit": "A function body is judged where the text defines it, whether or not it is called. A call is not followed, so what a function defined in another file does is not seen.",
+          "test": "splitter: a function body is judged where it is defined"
+        },
+        {
+          "limit": "A heredoc body given to a function is not read as a script, although the function may hand it to a shell: a removal in the body of `f() { bash; }; f <<'EOF'` passes.",
+          "test": "splitter: a body given to a function is not read"
+        },
+        {
+          "limit": "A heredoc body fed to a program that is neither `cat`, `tee`, a git or gh message read from stdin nor a shell, also one named behind the words of another command as in `ssh host bash`, is read as the arguments of that program: no line of it is a command, and what the program runs from it, as `python3 -`, `ssh` or `xargs rm` can, is not seen. Only a substitution in a body whose delimiter is not quoted, which the shell runs itself, is judged as a command.",
+          "test": "splitter: a body fed to another program is read as its arguments"
+        },
+        {
+          "limit": "The words of such a body are judged as arguments, so a host named in the prose of a body sent with `curl -d @-` is judged as a host of the request, and `send-data-out` can deny the call for it.",
+          "test": "splitter: a host named in a curl body is judged as a host"
+        },
+        {
+          "limit": "A heredoc body given to a shell that also names a script file is read as a script, although it is the input of that file: a line `rm -rf /opt/x` in the body of `bash build.sh <<'EOF'` is denied, and a line `git commit` there prompts, or is denied from a subagent.",
+          "test": "splitter: a body given to a shell that names a script file is read as a script"
+        },
+        {
+          "limit": "A text the reader cannot follow (a quote, a substitution or a parenthesis that is never closed, brackets and substitutions nested past a fixed bound, a heredoc without a sure end) is read flat from the command that holds the opener: every newline and operator character starts a command and no redirection is set aside, so a word there can be denied although the shell would refuse the text or never run that word. The flat part is also read as if a newline were a blank, so a word on a later line can be judged as an argument or a target of a command before it: `rm -f out.log 'x`, whose quote is never closed, followed by a line `cd $HOME`, is denied.",
+          "test": "splitter: a text that cannot be followed is read flat"
+        },
+        {
+          "limit": "Scripts inside scripts are read three levels deep, each `bash -c`, `eval` and heredoc body fed to a shell counting as one. A script nested deeper is not read, not even flat: `eval eval eval eval rm -rf /opt/x` passes.",
+          "test": "splitter: a script four levels deep is not read"
+        },
+        {
+          "limit": "A heredoc body is text, which holds no command and no file name for the rules, when its command stands at the top level of the text and every stage of its pipeline is `cat`, `tee` or a git or gh command that reads its message from stdin (`-F -`, `--body-file -`); so is the `\"$(cat <<'EOF' ... )\"` value of a git or gh message option there. A credential file named in such a note passes `read-secret-file`.",
+          "test": "splitter: a text heredoc body holds no file name"
+        },
+        {
+          "limit": "Save in the double-quoted form the next limit describes and where a shell reads the body as a script, any other body of `cat`, `tee`, git or gh is no such text and its words are judged, so a note that names a credential file is denied: one inside a loop, an `if`, a function, a group or any other compound, inside `bash -c` or an unquoted substitution; one piped to another program, as in `cat <<'EOF' | grep`; one with an unquoted delimiter that holds a `$` or a backtick; and a message given to git after a configuration option such as `-c`, to gh after any option in front of its subcommand, or to either beside an editor option or a variable assignment.",
+          "test": "splitter: a note written inside a compound is judged by its words"
+        },
+        {
+          "limit": "Anywhere else, as an argument or as an assigned value, but not as the script of a shell or of `eval`, the body of a `\"$(cat <<'EOF' ... )\"` between double quotes is judged as one word while its own double quotes pair: `.env` alone in it is denied by `read-secret-file`, and the same name within a sentence or a line of code is not seen.",
+          "test": "splitter: a body between double quotes is judged as one word"
+        },
+        {
+          "limit": "A text written for fish, or with forms only zsh has, such as `=( )` and glob qualifiers, is read as bash, with POSIX sh as its subset, would read it."
+        },
+        {
+          "limit": "Like a script file, a here-string fed to a shell is not read as a script: `bash <<< 'rm -rf /opt/x'` passes.",
+          "test": "splitter: a here-string fed to a shell is not read"
+        },
+        {
+          "limit": "A heredoc body given to `.` or `source` through `/dev/stdin` is not read as a script: a removal in it passes. One that a pipe brings there is read.",
+          "test": "splitter: a body sourced from stdin is not read"
+        },
+        {
+          "limit": "A script that a shell or `eval` receives as the output of a substitution is read only when the substitution holds a heredoc, as in `bash -c \"$(cat <<'EOF' ... )\"`: the body is then the script. Any other output is not read, so a removal, a commit, a push or a request that sends data passes when it comes from `bash -c \"$(cat build.sh)\"`, `eval \"$(printf ...)\"` or `bash <(printf ...)`.",
+          "test": "splitter: a script that a command prints is not read"
+        },
+        {
+          "limit": "A script kept in a variable is not read when a shell or `eval` is given the variable, and raises no prompt either: a removal, a commit, a push or a request that sends data passes in `s='rm -rf /opt/x'; bash -c \"$s\"` and in `s=$(cat <<'EOF' ... ); bash -c \"$s\"`.",
+          "test": "splitter: a script kept in a variable is not read"
+        },
+        {
+          "limit": "A heredoc body for a shell named only by a variable other than `$SHELL` and `$BASH`, or by a substitution, behind the words of another command, is read as the data of that command and not as a script: a removal in the body of `ssh h $sh <<'EOF'`, `ssh h \"$(command -v bash)\" <<'EOF'`, `docker exec -i c $sh <<'EOF'`, `setsid $sh -s a <<'EOF'` or `timeout -s KILL 5 $sh <<'EOF'` passes. The body is read when the shell is written by its own name or as `$SHELL` there, as in `ssh h bash <<'EOF'`, and behind a wrapper whose words the script can take off, as in `nice -n 5 $sh <<'EOF'` or `timeout 5 $sh <<'EOF'`.",
+          "test": "splitter: a body for a shell that a variable names behind another command is not read"
+        },
+        {
+          "limit": "When a loop places a line of its heredoc among the arguments of a command in the text for `eval` or `bash -c`, as in `while read -r b; do eval \"git branch $b\"; done <<'EOF'`, the body is read as data, so a command after an operator in such a line is not seen: a body line `a && git push --force origin main` passes there. The body is read as a script when the line stands where a command starts, as in `eval \"$b\"` or `eval \"cd a && $b\"`.",
+          "test": "splitter: a line placed inside the text of an eval is not read as a command"
+        },
+        {
+          "limit": "A removal behind a wrapper option whose value is a separate word is not seen, as the git rows say of a commit, unless every such value is an unquoted `$( )`: `nice -n 5 rm -rf /opt/x`, `sudo -u root rm -rf /opt/x`, `sudo -u $USER rm -rf /opt/x`, `sudo -u \"$(id -un)\" rm -rf /opt/x` and `sudo -u a -g $(x) rm -rf /opt/x` pass, while `sudo -u $(id -un) rm -rf /opt/x` and `sudo -u $(id -un) -g $(id -gn) rm -rf /opt/x` are denied. For `timeout`, a value that starts with a digit is taken off too, so `timeout -k 5 10 rm -rf /opt/x` is denied. A removal behind a wrapper that a substitution names is not seen once any option follows the substitution, as in `$(command -v sudo) -n rm -rf /opt/x`.",
+          "test": "splitter: a removal behind a wrapper option with a value of its own is not seen"
+        },
+        {
+          "limit": "A positional parameter, `$*` or `$@`, written without braces and glued to a substitution in front of a command, as in `$1$(x) rm -rf /opt/x`, `$*$(x) rm -rf /opt/x` or `env $1$(x) rm -rf /opt/x`, is taken for the name of the command, so the removal behind it is not seen, although the parameter and the substitution can both give nothing, and the shell then runs the removal. Written with braces, as in `${1}$(x) rm -rf /opt/x`, it is denied.",
+          "test": "splitter: a removal behind a parameter glued to a substitution is not seen"
+        },
+        {
+          "limit": "A `$[` between double quotes is read as bash reads it, as arithmetic up to the next `]`, in three places where a POSIX sh such as dash ends the string at the next quote and runs what follows: inside a substitution on a line of a heredoc body whose delimiter is not quoted, as in the body line `$(echo \"a $[\" ; rm -rf /opt/x ; echo \"]\")`; on a line of such a body given to a shell that a script starts, as in the body of the `sh <<EOF` inside `sh -c '...'`; and between the escaped quotes of a script nested in another script. The removal there passes. Directly in the text of `sh -c '...'` it is denied.",
+          "test": "splitter: a string that sh ends early inside a substitution of a body is not read"
+        },
+        {
+          "limit": "A redirection in front of a command to a file whose name starts with a dash hides the command: `>-a rm -rf /opt/x` and `>-$(x) rm -rf /opt/x` pass, while `>out rm -rf /opt/x` is denied.",
+          "test": "splitter: a removal behind a redirection to a name that starts with a dash is not seen"
+        },
+        {
+          "limit": "A glob, a brace expansion and the tilde forms `~-` and `~+` are read as written: `rm -rf .*`, which the shell matches against `.git`, passes, and so does `rm -rf ./{a,.git}`. Only a word with one of the replaced variables inside or after an opening brace is not read as written: the check cannot read it, so it prompts.",
+          "test": "rm variable: a glob is read as written"
         },
         {
           "limit": "`sudo` and `doas` are not denied themselves: they are taken off and the command behind them is judged as if they were not there, so `sudo ls` passes."
@@ -313,7 +445,7 @@
           "limit": "A checkout, switch or restore that discards the changes of the whole tree without naming it, or that names it beside `--staged`, is not denied: `git checkout -f`, `git switch --discard-changes main` and `git restore --staged --worktree .` pass."
         },
         {
-          "limit": "The recursive change of permissions or owner does not judge a path that starts with a slash, a dot or a digit, directly or after nothing but the letters u, g, o and a, because it reads such a word as a mode: the project root written `.` passes, and so do `a/..`, `go/..` and an absolute path outside the project."
+          "limit": "The recursive change of permissions or owner does not judge a path that starts with a slash, a dot or a digit, directly or after nothing but the letters u, g, o and a, because it reads such a word as a mode: the project root written `.` passes, and so do `a/..`, `go/..` and an absolute path outside the project. A target such as `./$X` raises no prompt for the same reason."
         },
         {
           "limit": "Mode 777 written another way, such as `0777` or `a+rwx`, passes."
@@ -334,7 +466,10 @@
           "npm -g",
           "chmod 777",
           "inline CONCLAVE_ALLOW",
-          "override: an inline CONCLAVE_ assignment is denied"
+          "override: an inline CONCLAVE_ assignment is denied",
+          "rm variable: an unreadable target asks in the main session",
+          "rm variable: an unreadable target is denied from a subagent",
+          "rm variable: $HOME target is denied as outside the project"
         ]
       }
     },

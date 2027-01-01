@@ -122,7 +122,7 @@ needs, so the lead can pause between stages and the user can read, edit and resu
 | `analysis` | the architect's analysis of the current state | `state.analysis` |
 | `plan` | the analysis first when there is no plan, no `state.analysis`, no `exec.brief` and `skip` lacks `analysis`; design study (`exec.mode: "design"`), pm, architect, design duel, consult | `state.analysis`, `state.briefs` (final), spec, contracts, expected failures |
 | `build` | contract tests, build, cross-check, challenge | files changed, challenges, escalations |
-| `review` | lenses, refute, fix, probes | findings confirmed and fixed, refuted ones with their reasons in `state.history`, probe results |
+| `review` | [cold read and second look per lens, refute, fix, close by the finder, a verdict per round](review-findings.md#the-review-exchange), probes | findings confirmed and fixed, refuted and withdrawn ones with their reasons in `state.history`, each round's verdict, probe results |
 | `finish` | tests, docs with audit, QA | `accepted` or `not-ready`, `commit_plan` |
 
 Pace is the lead's setting, from `--pace` on the command, else `profile.pace`, else

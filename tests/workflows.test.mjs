@@ -68,14 +68,22 @@ const withoutConstitution = (calls, constant) => calls
 
 const SPECIALISTS = [{ name: 'tz', role: 'consultant', brief: 'You know time zones.' }, { name: 'sql', role: 'reviewer', brief: 'You know query plans.' }]
 
-// The fake agent: answers each call by its label, with knobs per scenario.
+// The ids a closing prompt hands over.
+const handedIds = (prompt) => [...prompt.matchAll(/"id": "(F\d+)"/g)].map((m) => m[1])
+// A closing answer that gives every handed finding the same outcome.
+const closing = (outcome, reason = `${outcome} reason`, over = {}) => (prompt) => ({ verdict: outcome === 'not_fixed' ? 'changes' : 'approve', findings: [], closed: handedIds(prompt).map((id) => ({ id, outcome, reason })), ...over })
+
+// The fake agent: answers each call by its label, with knobs per scenario. `sc.answers` comes
+// first: a table of label to answer (null for an agent that returns nothing), or to a function of
+// the prompt.
 function fakeAgent(sc, calls) {
-  const st = { chal: {}, probes: 0, qa: 0 }
+  const st = { chal: {}, probes: 0, qa: 0, cold: {} }
   return async (prompt, opts = {}) => {
-    calls.push({ label: opts.label || '', agentType: opts.agentType, type: (opts.agentType || 'plain').replace('conclave:', ''), model: opts.model || 'inherit', effort: opts.effort, schema: opts.schema, prompt })
+    calls.push({ label: opts.label || '', agentType: opts.agentType, type: (opts.agentType || 'plain').replace('conclave:', ''), model: opts.model || 'inherit', effort: opts.effort, phase: opts.phase, schema: opts.schema, prompt })
     const l = opts.label || ''
     const comps = (sc.exec && sc.exec.components) || ['backend']
     if (!opts.schema) return 'guidance'
+    if (sc.answers && l in sc.answers) return typeof sc.answers[l] === 'function' ? sc.answers[l](prompt) : sc.answers[l]
     if (l === 'profile') return { profile: sc.loadedProfile || template }
     if (l === 'analysis') return sc.noAnalysis ? null : { request: 'do x', current_state: sc.analysisState || 'read today: a.js calls b.js', constraints: ['c1 (docs/x.md)'], unknowns: [], components: comps, ...(sc.analysisDiagram ? { diagrams: [{ title: 'today flow', kind: 'flowchart', mermaid: 'flowchart LR\n  A["a.js"] --> B["b.js"]' }] } : {}) }
     if (l === 'design-study') return { problems: ['p'], proposed_model: 'model M', alternatives: [{ name: 'A', summary: 's', pros: ['x'], cons: ['y'] }], decisions: sc.designDecides && !(sc.exec && sc.exec.proceed) ? [{ question: 'storage?', options: [{ label: 'sqlite', consequence: 'c1' }, { label: 'files', consequence: 'c2' }], recommendation: 'sqlite' }] : [], migration: 'none', risks: [] }
@@ -95,8 +103,13 @@ function fakeAgent(sc, calls) {
     }
     if (l.startsWith('xcheck')) return { mismatches: [] }
     if (l.startsWith('challenge')) { const c = l.split(' ')[0]; st.chal[c] = (st.chal[c] || 0) + 1; return st.chal[c] === 1 ? { challenges: sc.challenges || [{ file: 'backend/x.py', severity: 'high', summary: 'c1', why_it_matters: 'w', demand: 'd' }] } : { challenges: [], escalations: [] } }
-    if (l.startsWith('review:') && sc.reviews) return { findings: sc.reviews(l) }
-    if (l.startsWith('review:')) return l.includes('correctness') && (l.endsWith('r1') || !/ r\d$/.test(l)) && !sc.cleanReview ? { findings: [{ file: 'backend/x.py', line: 1, severity: 'high', summary: 'bug', failure_scenario: 'f' }] } : { findings: [] }
+    if (l.startsWith('review:')) {
+      const findings = sc.reviews ? sc.reviews(l) : l.includes('correctness') && (l.endsWith('r1') || !/ r\d$/.test(l)) && !sc.cleanReview ? [{ file: 'backend/x.py', line: 1, severity: 'high', summary: 'bug', failure_scenario: 'f' }] : []
+      st.cold[l.slice('review:'.length)] = findings.length
+      return { findings }
+    }
+    if (l.startsWith('reread:')) return { verdict: st.cold[l.slice('reread:'.length)] ? 'changes' : 'approve', findings: [] }
+    if (l.startsWith('close:')) return closing(sc.notFixed ? 'not_fixed' : 'fixed')(prompt)
     if (l.startsWith('verify')) return { refuted: Boolean(sc.refuteAll) || Boolean(sc.refutes && prompt.includes(sc.refutes)), reason: 'r' }
     if (l.startsWith('recheck')) return { fixed: !sc.notFixed, reason: 'ok' }
     if (l === 'probes' || l === 'probes:again') {
@@ -156,11 +169,44 @@ const OPEN = [
 const refuterLabels = (r) => r.calls.filter((c) => c.type === 'refuter' && c.label.startsWith('verify:')).map((c) => c.label)
 const refuterPrompts = (r) => r.calls.filter((c) => c.type === 'refuter' && c.label.startsWith('verify:')).map((c) => c.prompt)
 const recheckLabels = (r) => r.labels.filter((l) => l.startsWith('recheck:'))
+const closeLabels = (r) => r.labels.filter((l) => l.startsWith('close:'))
 const fixFindings = (r) => (r.result.state.history.find((h) => h.phase === 'fix r1') || {}).findings || []
 const occurrences = (text, needle) => text.split(needle).length - 1
 // Lenses that answer by label; the others return nothing.
 const byLens = (table) => (label) => { const k = Object.keys(table).find((x) => label.startsWith(`review:${x}`)); return k ? table[k] : [] }
 const T2R = (over) => ({ ...T2, stage: 'review', ...over })
+// ---- the review exchange ----
+const A1 = { file: 'backend/a.py', line: 4, severity: 'medium', summary: 'DEFECT-A', failure_scenario: 'fa' }
+const B1 = { file: 'backend/b.py', line: 9, severity: 'medium', summary: 'DEFECT-B', failure_scenario: 'fb' }
+const NEW = { file: 'backend/n.py', line: 2, severity: 'medium', summary: 'DEFECT-NEW', failure_scenario: 'fn' }
+const TWO = { correctness: [A1], security: [B1] }
+const ZERO = { raised_cold: 0, raised_with_reports: 0, raised_at_close: 0, refuted: 0, confirmed: 0, fixed: 0, withdrawn: 0, open: 0, held: 0 }
+const WITH_SQL = { ...reviewState(['backend']).plan, specialists: [SPECIALISTS[1]] }
+const EXS = (over) => reviewState(['backend'], { reports: { backend: { summary: 'REPORT-SUMMARY', files_changed: [], checks_passed: true, rebuttals: ['REPORT-REBUTTAL'] } }, ...over })
+// A review launch on that state; `rounds` goes to exec, the other knobs to the fake agent.
+const exchange = (state, { rounds = 1, ...knobs } = {}) => runScenario(wf('dev-team'), { profile: profileWith({}), exec: T2R({ rounds, state: EXS(state) }), ...knobs })
+const verdictOf = (r, round) => {
+  const found = r.result.state.history.filter((h) => h.phase === `verdict r${round}`)
+  eq(found.length, 1)
+  return found[0]
+}
+// An agent whose call throws; one that answers each of its calls in turn.
+const failing = () => { throw new Error('agent failed') }
+const inTurn = (...answers) => () => answers.shift()
+// The no-verdict stop: whom it names and why, what it offers, and that nothing follows it.
+// `judged` is the number of refuter calls made before it (0 in round 1).
+const stoppedWithout = (r, silent, judged = 0, round = 1) => {
+  const { question, context } = r.result.decision_request
+  eq(r.result.status, 'needs-human'); eq(r.result.phase, 'Review'); eq(r.result.state.reviewClean, false)
+  eq(question, `The review has no verdict from ${silent.map(([lens, , reason]) => `${lens} (${reason})`).join(', ')}. Decide: run the review again, a narrower task, or making that change by hand without Conclave.`)
+  deepEq(Object.keys(context).sort(), ['no_verdict', 'unresolved_findings']); deepEq(context.no_verdict, silent.map(([lens, step, reason]) => ({ lens, step, reason })))
+  deepEq(context.unresolved_findings, r.result.state.unresolved)
+  eq(r.calls.filter((c) => c.type === 'refuter').length, judged); if (!judged) eq(r.labels.some((l) => l.startsWith('fix ')), false)
+  const v = verdictOf(r, round)
+  eq(v.verdict, 'open'); for (const [lens] of silent) eq(v.lenses[lens], null)
+  const { phase, ...record } = v
+  deepEq(r.result.state.reviewVerdict, record)
+}
 const sharedBlock = (script) => regionOf(script, '// ---- findings: path reduction and merge', '// ---- end of the shared findings block ----')
 // A profile whose component paths are short enough to occur twice in an absolute path.
 const SHORT = { ...template, components: [{ ...template.components[0], paths: ['src/'], tests: ['tests/'] }, { ...template.components[1], paths: ['web/src/'], tests: ['web/tests/'] }] }
@@ -766,15 +812,16 @@ const cases = [
     const fb = await none(['frontend', 'backend']); includes(fb.labels, 'fix r1:frontend'); notIncludes(fb.labels, 'fix r1:backend')
     const bf = await none(['backend', 'frontend']); includes(bf.labels, 'fix r1:backend'); notIncludes(bf.labels, 'fix r1:frontend')
   }],
-  ['[merge] two lenses on one file and line: one refutation, one fix item, one recheck, both summaries, highest severity', 'dev-team', { profile: profileWith({}), exec: T2R({ refute_votes_high: 3, state: reviewState(['backend']) }), reviews: byLens({ correctness: [{ file: 'backend/x.py', line: 7, severity: 'medium', summary: 'missing guard on the empty list', failure_scenario: 'f1' }], security: [{ file: 'backend/x.py', line: 7, severity: 'high', summary: 'unvalidated input reaches the query', failure_scenario: 'f2' }] }) }, async (r) => {
+  // Changed expectation (0.6.0): the lens of the leading copy closes the merged finding, in place of a refuter recheck.
+  ['[merge] two lenses on one file and line: one refutation, one fix item, one closing call, both summaries, highest severity', 'dev-team', { profile: profileWith({}), exec: T2R({ refute_votes_high: 3, state: reviewState(['backend']) }), reviews: byLens({ correctness: [{ file: 'backend/x.py', line: 7, severity: 'medium', summary: 'missing guard on the empty list', failure_scenario: 'f1' }], security: [{ file: 'backend/x.py', line: 7, severity: 'high', summary: 'unvalidated input reaches the query', failure_scenario: 'f2' }] }) }, async (r) => {
     eq(r.result.status, 'stage-done')
     eq(refuterLabels(r).join(','), 'verify:x.py v1,verify:x.py v2,verify:x.py v3')
     for (const p of refuterPrompts(r)) { contains(p, 'missing guard on the empty list'); contains(p, 'unvalidated input reaches the query') }
     const fix = promptOf(r, 'fix r1:backend')
     contains(fix, 'missing guard on the empty list'); contains(fix, 'unvalidated input reaches the query'); contains(fix, 'f1'); contains(fix, 'f2')
-    eq(recheckLabels(r).join(','), 'recheck:x.py')
+    eq(closeLabels(r).join(','), 'close:security r1'); deepEq(recheckLabels(r), [])
     const [f] = fixFindings(r)
-    // The most severe copy leads, so the scenario the refuters and the recheck judge first is the one its severity comes from.
+    // The most severe copy leads, so the scenario the refuters and the closing lens judge first is the one its severity comes from.
     eq(fixFindings(r).length, 1); eq(f.severity, 'high'); eq(f.lens, 'correctness, security'); eq(f.summary, 'unvalidated input reaches the query'); eq(f.failure_scenario, 'f2')
     deepEq(f.also_reported, [{ lens: 'correctness', severity: 'medium', summary: 'missing guard on the empty list', failure_scenario: 'f1' }])
     const low = await runScenario(wf('dev-team'), { profile: profileWith({}), exec: T2R({ refute_votes_high: 3, state: reviewState(['backend']) }), reviews: byLens({ correctness: [{ file: 'backend/x.py', line: 7, severity: 'medium', summary: 'a', failure_scenario: 'f1' }], 'stack:python': [{ file: 'backend/x.py', line: 7, severity: 'low', summary: 'b', failure_scenario: 'f2' }] }) })
@@ -782,11 +829,13 @@ const cases = [
     const single = await runScenario(wf('dev-team'), { profile: profileWith({}), exec: T2R({ state: reviewState(['backend']) }), reviews: byLens({ correctness: [{ file: 'backend/x.py', line: 7, severity: 'medium', summary: 'a', failure_scenario: 'f1' }] }) })
     eq(Object.keys(fixFindings(single)[0]).includes('also_reported'), false)
   }],
+  // Changed expectation (0.6.0): each of the two lenses closes its own finding, in place of two rechecks.
   ['[merge] absolute and relative spellings merge; two lines stay apart; no-line findings keep the old rule', 'dev-team', { profile: profileWith({}), exec: T2R({ state: reviewState(['backend']) }), reviews: byLens({ correctness: [{ file: 'backend/x.py', line: 7, severity: 'medium', summary: 'a', failure_scenario: 'f1' }], security: [{ file: '/home/dev/shop/backend/x.py', line: 7, severity: 'medium', summary: 'b', failure_scenario: 'f2' }] }) }, async (r) => {
     eq(refuterLabels(r).join(','), 'verify:x.py'); eq(fixFindings(r).length, 1); eq(fixFindings(r)[0].file, 'backend/x.py')
     const go = (table) => runScenario(wf('dev-team'), { profile: profileWith({}), exec: T2R({ state: reviewState(['backend']) }), reviews: byLens(table) })
     const lines = await go({ correctness: [{ file: 'backend/x.py', line: 10, severity: 'medium', summary: 'a', failure_scenario: 'f' }], security: [{ file: 'backend/x.py', line: 11, severity: 'medium', summary: 'a', failure_scenario: 'f' }] })
-    eq(refuterLabels(lines).length, 2); eq(fixFindings(lines).length, 2); eq(recheckLabels(lines).length, 2)
+    eq(refuterLabels(lines).length, 2); eq(fixFindings(lines).length, 2)
+    eq(closeLabels(lines).sort().join(','), 'close:correctness r1,close:security r1'); deepEq(recheckLabels(lines), [])
     const prefix = 'the handler never closes the session when'
     const same = await go({ correctness: [{ file: 'backend/x.py', severity: 'medium', summary: `${prefix} the request fails`, failure_scenario: 'f' }], security: [{ file: 'backend/x.py', severity: 'medium', summary: `${prefix} the client hangs up`, failure_scenario: 'f' }] })
     eq(refuterLabels(same).length, 1); eq(fixFindings(same)[0].summary, `${prefix} the request fails`)
@@ -850,16 +899,27 @@ const cases = [
     contains(p, 'If you made this edit, take it back by an edit, never from version control, unless the brief requires it. If you did not make it, leave the file alone. Say under deviations which it was.'); lacks(p, 'Revert it')
   }],
   // Challenger: the refuter's rule is "the finding stands only if the failure scenario is
-  // reachable", and the recheck asks whether "the failure scenario is no longer reachable".
+  // reachable", and the closing lens is asked whether "the failure scenario is no longer reachable".
   // A merged finding takes the highest severity, so it must also show the scenario that
-  // severity belongs to; otherwise a high copy is judged and rechecked on a lower copy's scenario.
-  ['[merge] a merged finding shows the refuter, the fix and the recheck the scenario of every copy', 'dev-team', { profile: profileWith({}), exec: T2R({ refute_votes_high: 3, state: reviewState(['backend']) }), reviews: byLens({ correctness: [{ file: 'backend/x.py', line: 7, severity: 'low', summary: 'naming is unclear', failure_scenario: 'LOW-SCENARIO a reader misreads the name' }], security: [{ file: 'backend/x.py', line: 7, severity: 'high', summary: 'unvalidated input reaches the query', failure_scenario: 'HIGH-SCENARIO a crafted id drops the table', suggested_fix: 'HIGH-FIX bind the parameter' }] }) }, (r) => {
+  // severity belongs to; otherwise a high copy is judged and closed on a lower copy's scenario.
+  // Changed expectation (0.6.0): the closing prompt of the leading lens takes the place of the recheck's.
+  ['[merge] a merged finding shows the refuter, the fix and the closing lens the scenario of every copy', 'dev-team', { profile: profileWith({}), exec: T2R({ refute_votes_high: 3, state: reviewState(['backend']) }), reviews: byLens({ correctness: [{ file: 'backend/x.py', line: 7, severity: 'low', summary: 'naming is unclear', failure_scenario: 'LOW-SCENARIO a reader misreads the name' }], security: [{ file: 'backend/x.py', line: 7, severity: 'high', summary: 'unvalidated input reaches the query', failure_scenario: 'HIGH-SCENARIO a crafted id drops the table', suggested_fix: 'HIGH-FIX bind the parameter' }] }) }, (r) => {
     eq(refuterLabels(r).join(','), 'verify:x.py v1,verify:x.py v2,verify:x.py v3')
     for (const p of refuterPrompts(r)) contains(p, 'HIGH-SCENARIO a crafted id drops the table')
     contains(promptOf(r, 'fix r1:backend'), 'HIGH-SCENARIO a crafted id drops the table')
     contains(promptOf(r, 'fix r1:backend'), 'HIGH-FIX bind the parameter')
-    const recheck = r.calls.find((c) => c.label.startsWith('recheck:'))
-    contains(recheck.prompt, 'HIGH-SCENARIO a crafted id drops the table')
+    eq(closeLabels(r).join(','), 'close:security r1'); deepEq(recheckLabels(r), [])
+    contains(promptOf(r, 'close:security r1'), 'HIGH-SCENARIO a crafted id drops the table'); contains(promptOf(r, 'close:security r1'), 'LOW-SCENARIO a reader misreads the name')
+  }],
+  // One lens closes every copy of a merged finding, so a rebuttal of its own scenario alone must
+  // not withdraw the defect another lens raised on that line.
+  ['[merge] the closing lens withdraws a merged finding only when the rebuttal holds for every scenario', 'dev-team', { profile: profileWith({}), exec: T2R({ state: reviewState(['backend']) }), reviews: byLens({ correctness: [{ file: 'backend/x.py', line: 7, severity: 'medium', summary: 'missing guard on the empty list', failure_scenario: 'EMPTY-LIST' }], security: [{ file: 'backend/x.py', line: 7, severity: 'high', summary: 'unvalidated input', failure_scenario: 'INPUT' }] }) }, (r) => {
+    eq(closeLabels(r).join(','), 'close:security r1')
+    const lines = promptOf(r, 'close:security r1').split('\n')
+    const rule = (start) => lines.find((l) => l.startsWith(start)) || ''
+    contains(rule('- `withdrawn`'), 'for every scenario, those under also_reported included')
+    contains(rule('- `fixed`'), 'those under also_reported included')
+    contains(rule('A finding with also_reported'), 'When one of them still stands, answer `not_fixed` and name it')
   }],
   // Challenger: a lead that writes one file as a string must not have that file sent to a dev
   // as "edited outside the allowed paths ... take it back by an edit": either it is taken as one path, or
@@ -894,8 +954,10 @@ const cases = [
     const root = await runScenario(wf('dev-team'), { profile: profileWith({}), exec: T2R({ components: ['backend', 'frontend'], state: reviewState(['backend', 'frontend']) }), reviews: byLens({ correctness: [{ file: '/srv/shop/Dockerfile', line: 3, severity: 'medium', summary: 's', failure_scenario: 'f' }], security: [{ file: '/srv/shop/README.md', line: 5, severity: 'medium', summary: 's', failure_scenario: 'f' }] }) })
     includes(root.labels, 'fix r1:devops'); includes(root.labels, 'fix r1:docs'); notIncludes(root.labels, 'fix r1:backend'); notIncludes(root.labels, 'fix r1:frontend')
   }],
+  // Changed expectation (0.6.0): the two lenses close the two findings, in place of two rechecks.
   ['[merge] the root Dockerfile and a component\'s Dockerfile at the same line are two findings', 'dev-team', { profile: profileWith({}), exec: T2R({ components: ['backend', 'frontend'], state: reviewState(['backend', 'frontend']) }), reviews: byLens({ correctness: [{ file: 'Dockerfile', line: 3, severity: 'medium', summary: 'root image runs as root', failure_scenario: 'f1' }], security: [{ file: '/srv/shop/backend/Dockerfile', line: 3, severity: 'medium', summary: 'backend image pins no digest', failure_scenario: 'f2' }] }) }, (r) => {
-    eq(refuterLabels(r).length, 2); eq(fixFindings(r).length, 2); eq(recheckLabels(r).length, 2)
+    eq(refuterLabels(r).length, 2); eq(fixFindings(r).length, 2)
+    eq(closeLabels(r).sort().join(','), 'close:correctness r1,close:security r1'); deepEq(recheckLabels(r), [])
     eq(fixFindings(r).some((f) => 'also_reported' in f), false)
     contains(promptOf(r, 'fix r1:devops'), 'root image runs as root'); lacks(promptOf(r, 'fix r1:devops'), 'backend image pins no digest')
     contains(promptOf(r, 'fix r1:backend'), 'backend image pins no digest'); lacks(promptOf(r, 'fix r1:backend'), 'root image runs as root')
@@ -922,16 +984,17 @@ const cases = [
   }],
 
   // ---- test engineer: review cost, gaps the dev scenarios leave open -----------------------
-  // The state a review stop actually leaves (fixed: false, recheck_reason) is the state the
+  // The state a review stop actually leaves (outcome, close_reason) is the state the
   // lead relaunches with; the open findings must be judged again from it, without those fields.
+  // Changed expectation (0.6.0): the finder left it open and closes it in the next launch, in place of the refuter.
   ['te: [resume] a review stopped with open findings, relaunched with its own state, judges them again', 'dev-team', { profile: profileWith({}), exec: T2R({ state: reviewState(['backend']) }), reviews: byLens({ correctness: [{ file: 'backend/a.py', line: 4, severity: 'medium', summary: 'still open after the fix', failure_scenario: 'f1' }] }), notFixed: true }, async (r) => {
-    eq(r.result.status, 'needs-human'); eq(r.result.state.unresolved.length, 1); eq(r.result.state.unresolved[0].fixed, false)
+    eq(r.result.status, 'needs-human'); eq(r.result.state.unresolved.length, 1); eq(r.result.state.unresolved[0].outcome, 'not_fixed'); eq(r.result.state.unresolved[0].close_reason, 'not_fixed reason')
     const again = await runScenario(wf('dev-team'), { profile: profileWith({}), exec: T2R({ state: r.result.state }), reviews: () => [] })
     eq(again.result.status, 'stage-done'); eq(again.result.state.reviewClean, true); deepEq(again.result.state.unresolved, [])
     eq(refuterLabels(again).join(','), 'verify:a.py')
     const p = refuterPrompts(again)[0]
-    contains(p, 'still open after the fix'); lacks(p, '"fixed"'); lacks(p, '"recheck_reason"'); lacks(p, '"verdict_reason"'); lacks(p, '"refuted"')
-    includes(again.labels, 'fix r1:backend'); eq(recheckLabels(again).join(','), 'recheck:a.py')
+    contains(p, 'still open after the fix'); lacks(p, '"fixed"'); lacks(p, '"recheck_reason"'); lacks(p, '"verdict_reason"'); lacks(p, '"refuted"'); lacks(p, '"id"'); lacks(p, '"outcome"'); lacks(p, '"close_reason"')
+    includes(again.labels, 'fix r1:backend'); eq(closeLabels(again).join(','), 'close:correctness r1'); deepEq(recheckLabels(again), [])
   }],
   ['te: [resume] escalations and open findings are both judged in round 1, and one at the same line is judged once', 'dev-team', { profile: profileWith({}), exec: T2R({ refute_votes_high: 3, state: reviewState(['backend'], { unresolved: OPEN, escalated: [{ file: 'backend/a.py', line: 4, severity: 'high', summary: 'challenger escalation', failure_scenario: 'esc', lens: 'backend-challenge' }, { file: 'backend/c.py', line: 2, severity: 'medium', summary: 'other escalation', failure_scenario: 'esc2', lens: 'backend-challenge' }] }) }), reviews: () => [] }, (r) => {
     eq(r.result.status, 'stage-done'); deepEq(r.result.state.escalated, [])
@@ -986,6 +1049,372 @@ const cases = [
   ['te: [docs] not audited survives in state for the lead to see', 'dev-team', { profile: profileWith({}), exec: { ...T2, stage: 'finish', skip: ['pm', 'architect', 'consult', 'crosscheck'], state: reviewState(['backend'], { reviewClean: true }) }, auditNothing: true }, (r) => {
     eq(r.result.status, 'accepted'); includes(r.labels, 'qa'); eq(r.result.state.docs.audited, false); eq(r.result.summary.docs_audited, false)
     eq(r.result.commit_plan.find((s) => s.title.startsWith('docs:')).rationale, 'docs writer, not audited')
+  }],
+
+  // ---- the review exchange: cold read, second look, the finder's close, a verdict per round ----
+  ['[exchange] the cold read holds no report and no brief; the second look adds the reports and the lens\'s own findings', 'dev-team', { profile: profileWith({}), exec: T2R({ state: EXS({ briefs: { backend: 'BRIEF-TEXT' }, plan: WITH_SQL }) }), reviews: byLens(TWO) }, (r) => {
+    eq(r.result.status, 'stage-done')
+    for (const piece of ['correctness', 'security', 'stack:python', 'stack:fastapi', 'sql']) {
+      const cold = r.labels.filter((l) => l === `review:${piece} r1`); const second = r.labels.filter((l) => l === `reread:${piece} r1`)
+      eq(cold.length, 1); eq(second.length, 1); eq(r.labels.indexOf(cold[0]) < r.labels.indexOf(second[0]), true)
+      const p = promptOf(r, cold[0])
+      for (const absent of ['Dev reports', 'REPORT-SUMMARY', 'REPORT-REBUTTAL', 'BRIEF-TEXT', 'Functional spec']) lacks(p, absent)
+      for (const present of ['Task:\nsmall', '`git diff origin/main` and `git status`', 'read the untracked files git status lists']) contains(p, present)
+      contains(promptOf(r, second[0]), 'Dev reports:\n'); contains(promptOf(r, second[0]), 'REPORT-REBUTTAL'); lacks(promptOf(r, second[0]), 'BRIEF-TEXT')
+      contains(promptOf(r, second[0]), 'Nothing above can be withdrawn or changed')
+    }
+    contains(promptOf(r, 'reread:correctness r1'), 'DEFECT-A'); lacks(promptOf(r, 'reread:correctness r1'), 'DEFECT-B')
+    contains(promptOf(r, 'reread:security r1'), 'DEFECT-B'); lacks(promptOf(r, 'reread:security r1'), 'DEFECT-A')
+    for (const step of ['review', 'reread']) contains(promptOf(r, `${step}:stack:python r1`), 'load conclave:stack-python with the Skill tool')
+    for (const p of refuterPrompts(r)) { lacks(p, 'Dev reports'); lacks(p, 'REPORT-'); lacks(p, 'BRIEF-TEXT') }
+  }],
+  ['[exchange] the goals and the acceptance criteria reach every reviewer and refuter, as a list or as one string', 'dev-team', { profile: profileWith({}), exec: T2R({ state: EXS({ spec: { summary: 's', goals: ['GOAL-1', 'GOAL-2'], acceptance: ['CRITERION-1'] } }) }), reviews: byLens(TWO) }, async (r) => {
+    eq(r.result.status, 'stage-done')
+    const judges = (run) => run.calls.filter((c) => /^(review|reread|close|verify):/.test(c.label) && c.type !== 'verifier')
+    eq(judges(r).some((c) => c.label.startsWith('close:')) && judges(r).some((c) => c.type === 'refuter'), true)
+    for (const c of judges(r)) contains(c.prompt, 'Functional spec (approved by the user; judge the change against it):\nGoals:\n- GOAL-1\n- GOAL-2\n\nAcceptance criteria:\n- CRITERION-1\n\n')
+    const typed = await exchange({ spec: { goals: 'GOAL as typed', acceptance: [] } }, { reviews: byLens(TWO) })
+    for (const c of judges(typed)) contains(c.prompt, 'Goals:\nGOAL as typed\n\nAcceptance criteria:\n(none)\n\n')
+    for (const spec of [null, { summary: 's' }, { goals: [], acceptance: '' }]) for (const c of judges(await exchange({ spec }, { reviews: byLens(TWO) }))) lacks(c.prompt, 'Functional spec')
+  }],
+  ['[exchange] what a second look adds is judged like a cold finding, and it withdraws none', 'dev-team', { profile: profileWith({}), exec: T2R({ state: EXS() }), reviews: byLens({ correctness: [A1] }), answers: { 'reread:correctness r1': { verdict: 'approve', findings: [], closed: [{ id: 'F1', outcome: 'withdrawn', reason: 'never mind' }] }, 'reread:security r1': { verdict: 'approve', findings: [{ ...B1, id: 'F9', outcome: 'fixed', close_reason: 'stale' }] } } }, (r) => {
+    eq(r.result.status, 'stage-done'); eq(refuterLabels(r).sort().join(','), 'verify:a.py,verify:b.py')
+    for (const p of refuterPrompts(r)) { lacks(p, '"F9"'); lacks(p, 'stale') }
+    deepEq(fixFindings(r).map((f) => [f.id, f.summary, f.lens, f.finder]), [['F1', 'DEFECT-A', 'correctness', 'correctness'], ['F2', 'DEFECT-B', 'security', 'security']])
+    const v = verdictOf(r, 1)
+    eq(v.verdict, 'converged'); deepEq(v.lenses, { correctness: 'approve', security: 'approve', python: 'approve', fastapi: 'approve' })
+    deepEq(v.counts, { ...ZERO, raised_cold: 1, raised_with_reports: 1, confirmed: 2, fixed: 2 })
+  }],
+  ['[exchange] a clean review: two calls per lens, no refuter, one converged verdict', 'dev-team', { profile: profileWith({}), exec: T2R({ state: EXS() }), cleanReview: true }, (r) => {
+    eq(r.result.status, 'stage-done'); eq(r.calls.length, 8); notIncludes(r.types, 'refuter'); eq(r.result.state.reviewClean, true)
+    const record = { round: 1, verdict: 'converged', lenses: { correctness: 'approve', security: 'approve', python: 'approve', fastapi: 'approve' }, counts: ZERO, open: [] }
+    deepEq(r.result.state.history, [{ phase: 'verdict r1', ...record }]); deepEq(r.result.state.reviewVerdict, record); deepEq(r.result.summary.review_verdict, record)
+  }],
+  ['[exchange] a round whose findings are all refuted converges, whatever the lenses asked for', 'dev-team', { profile: profileWith({}), exec: T2R({ state: EXS() }), reviews: byLens(TWO), refuteAll: true }, async (r) => {
+    eq(r.result.status, 'stage-done'); eq(r.labels.some((l) => /^(fix|close|recheck)/.test(l)), false)
+    eq(verdictOf(r, 1).verdict, 'converged'); eq(verdictOf(r, 1).lenses.security, 'changes'); deepEq(verdictOf(r, 1).counts, { ...ZERO, raised_cold: 2, refuted: 2 })
+    deepEq(r.result.state.history.map((h) => h.phase), ['review r1', 'verdict r1'])
+    const failed = await exchange({}, { reviews: byLens({ correctness: [A1] }), answers: { 'verify:a.py': null } })
+    eq(failed.result.status, 'stage-done'); eq(failed.result.state.history[0].refuted[0].verdict_reason, 'refuter failed'); eq(verdictOf(failed, 1).verdict, 'converged')
+  }],
+  ['[exchange] the finder closes its finding after the fix, with the owner\'s answer and no refuter', 'dev-team', { profile: profileWith({}), exec: T2R({ state: EXS() }), reviews: byLens({ correctness: [A1] }), answers: { 'fix r1:backend': { summary: 'FIX-ANSWER', files_changed: [], checks_passed: true, rebuttals: ['FIX-REBUTTAL'] } } }, (r) => {
+    eq(r.result.status, 'stage-done'); eq(r.result.state.reviewClean, true); deepEq(r.result.state.unresolved, [])
+    eq(closeLabels(r).join(','), 'close:correctness r1'); deepEq(recheckLabels(r), []); eq(refuterLabels(r).join(','), 'verify:a.py')
+    eq(r.labels.indexOf('verify:fix r1') < r.labels.indexOf('close:correctness r1'), true)
+    const p = promptOf(r, 'close:correctness r1')
+    deepEq(handedIds(p), ['F1']); contains(p, '"owner": "dev:backend"'); contains(p, 'Owners\' answers to this fix round:\n{\n  "dev:backend": {\n    "summary": "FIX-ANSWER"'); contains(p, 'FIX-REBUTTAL')
+    for (const word of ['`fixed`', '`not_fixed`', '`withdrawn`', '`closed`', '`findings`', '`verdict`']) contains(p, word)
+    deepEq(verdictOf(r, 1).counts, { ...ZERO, raised_cold: 1, confirmed: 1, fixed: 1 })
+  }],
+  ['[exchange] the re-read shape is the contract\'s, and the refuter shapes are unchanged', 'dev-team', { profile: profileWith({}), exec: T2R({ state: EXS({ unresolved: [OPEN[0]] }) }), reviews: byLens({ security: [B1] }) }, (r) => {
+    const item = { type: 'object', properties: { file: { type: 'string' }, line: { type: 'integer' }, severity: { type: 'string', enum: ['high', 'medium', 'low'] }, summary: { type: 'string' }, failure_scenario: { type: 'string' }, suggested_fix: { type: 'string' } }, required: ['file', 'severity', 'summary', 'failure_scenario'] }
+    const reread = { type: 'object', properties: { verdict: { type: 'string', enum: ['approve', 'changes'] }, findings: { type: 'array', items: item }, closed: { type: 'array', items: { type: 'object', properties: { id: { type: 'string' }, outcome: { type: 'string', enum: ['fixed', 'not_fixed', 'withdrawn'] }, reason: { type: 'string' } }, required: ['id', 'outcome', 'reason'] } } }, required: ['verdict', 'findings'] }
+    deepEq(schemaOf(r, 'reread:correctness r1'), reread); deepEq(schemaOf(r, 'close:security r1'), reread)
+    deepEq(schemaOf(r, 'review:correctness r1'), { type: 'object', properties: { findings: { type: 'array', items: item } }, required: ['findings'] })
+    deepEq(schemaOf(r, 'verify:b.py'), { type: 'object', properties: { refuted: { type: 'boolean' }, reason: { type: 'string' } }, required: ['refuted', 'reason'] })
+    deepEq(schemaOf(r, 'recheck:a.py'), { type: 'object', properties: { fixed: { type: 'boolean' }, reason: { type: 'string' } }, required: ['fixed', 'reason'] })
+  }],
+  ['[exchange] not fixed on the last round: the unchanged question, with the finder\'s reason, and finish refuses', 'dev-team', { profile: profileWith({}), exec: T2R({ state: EXS() }), reviews: byLens({ correctness: [A1] }), answers: { 'close:correctness r1': closing('not_fixed', 'GUARD-MISSING') } }, async (r) => {
+    eq(r.result.status, 'needs-human'); eq(r.result.phase, 'Review')
+    eq(r.result.decision_request.question, 'Review rounds exhausted with confirmed findings still open. Decide: another round, a narrower task, or making that change by hand without Conclave.')
+    deepEq(Object.keys(r.result.decision_request.context), ['unresolved_findings'])
+    const [f, ...more] = r.result.decision_request.context.unresolved_findings
+    eq(more.length, 0); eq(f.outcome, 'not_fixed'); eq(f.close_reason, 'GUARD-MISSING'); eq(f.id, 'F1')
+    eq(verdictOf(r, 1).verdict, 'open'); deepEq(verdictOf(r, 1).open, [{ id: 'F1', file: 'backend/a.py', line: 4, severity: 'medium', lens: 'correctness', summary: 'DEFECT-A' }]); eq(r.result.state.reviewClean, false)
+    const finish = await runScenario(wf('dev-team'), { profile: profileWith({}), exec: { ...T2, stage: 'finish', state: r.result.state } })
+    eq(finish.result.status, 'needs-human'); eq(finish.calls.length, 0)
+  }],
+  ['[exchange] not fixed, then fixed: round 2 is the finder\'s alone and the owner reads its reason', 'dev-team', { profile: profileWith({}), exec: T2R({ rounds: 2, state: EXS() }), reviews: byLens(TWO), answers: { 'close:correctness r1': closing('not_fixed', 'GUARD-MISSING') } }, (r) => {
+    eq(r.result.status, 'stage-done'); eq(r.labels.some((l) => /^(review|reread):.* r2$/.test(l)), false); eq(refuterLabels(r).length, 2)
+    eq(closeLabels(r).sort().join(','), 'close:correctness r1,close:correctness r2,close:security r1')
+    const fix = promptOf(r, 'fix r2:backend')
+    contains(fix, 'GUARD-MISSING'); contains(fix, '"id": "F1"'); lacks(fix, 'DEFECT-B'); includes(r.labels, 'verify:fix r2')
+    eq(r.labels.indexOf('fix r2:backend') < r.labels.indexOf('verify:fix r2') && r.labels.indexOf('verify:fix r2') < r.labels.indexOf('close:correctness r2'), true)
+    deepEq(r.result.state.history.map((h) => h.phase), ['fix r1', 'verdict r1', 'fix r2', 'verdict r2'])
+    eq(verdictOf(r, 1).verdict, 'open'); deepEq(verdictOf(r, 2), { phase: 'verdict r2', round: 2, verdict: 'converged', lenses: { correctness: 'approve' }, counts: { ...ZERO, fixed: 1 }, open: [] })
+    eq(r.result.state.reviewVerdict.round, 2)
+    // The entry of round 1 keeps what was handed over then.
+    eq('outcome' in fixFindings(r)[0], false)
+  }],
+  ['[exchange] a withdrawn finding is closed with no other fix, recorded with its reason and counted', 'dev-team', { profile: profileWith({}), exec: T2R({ rounds: 2, state: EXS() }), reviews: byLens(TWO), refutes: 'DEFECT-B', answers: { 'close:correctness r1': closing('withdrawn', 'R'.repeat(401)) } }, (r) => {
+    eq(r.result.status, 'stage-done'); notIncludes(r.labels, 'fix r2:backend'); deepEq(r.result.state.unresolved, [])
+    const [entry, ...more] = r.result.state.history.filter((h) => h.phase === 'review r1')
+    eq(more.length, 0); deepEq(entry.refuted.map((f) => f.summary), ['DEFECT-B'])
+    deepEq(entry.withdrawn, [{ file: 'backend/a.py', line: 4, severity: 'medium', lens: 'correctness', summary: 'DEFECT-A', close_reason: `${'R'.repeat(400)} [cut]` }])
+    eq(r.result.summary.findings_withdrawn, 1); eq(verdictOf(r, 1).counts.withdrawn, 1); eq(verdictOf(r, 1).counts.fixed, 0); eq(verdictOf(r, 1).verdict, 'converged')
+  }],
+  ['[exchange] a defect the fix created is judged by a refuter, then goes to its owner and back to the lens', 'dev-team', { profile: profileWith({}), exec: T2R({ rounds: 2, state: EXS() }), reviews: byLens({ correctness: [A1] }), answers: { 'close:correctness r1': closing('fixed', 'ok', { verdict: 'changes', findings: [NEW] }) } }, async (r) => {
+    eq(r.result.status, 'stage-done'); eq(refuterLabels(r).join(','), 'verify:a.py,verify:n.py')
+    contains(promptOf(r, 'fix r2:backend'), 'DEFECT-NEW'); lacks(promptOf(r, 'fix r2:backend'), 'DEFECT-A'); deepEq(handedIds(promptOf(r, 'close:correctness r2')), ['F2'])
+    deepEq(verdictOf(r, 1).counts, { ...ZERO, raised_cold: 1, raised_at_close: 1, confirmed: 2, fixed: 1, open: 1 }); eq(verdictOf(r, 2).verdict, 'converged')
+    const answers = { 'close:correctness r1': closing('fixed', 'ok', { verdict: 'changes', findings: [NEW] }) }
+    const last = await exchange({}, { reviews: byLens({ correctness: [A1] }), answers })
+    matches(last.result.decision_request.question, /^Review rounds exhausted/); deepEq(last.result.state.unresolved.map((f) => [f.id, f.summary, f.finder]), [['F2', 'DEFECT-NEW', 'correctness']])
+    const refutedNew = await exchange({}, { reviews: byLens(TWO), refutes: 'DEFECT-NEW', answers })
+    eq(refutedNew.result.status, 'stage-done'); deepEq(refutedNew.result.state.history.filter((h) => h.phase === 'review r1').map((h) => h.refuted.map((f) => f.summary)), [['DEFECT-NEW']])
+  }],
+  ['[exchange] a closing entry counts only for a finding handed to that lens, and the first one per id', 'dev-team', { profile: profileWith({}), exec: T2R({ state: EXS() }), reviews: byLens(TWO), answers: {
+    'close:correctness r1': { verdict: 'approve', findings: [], closed: [{ id: 'F2', outcome: 'fixed', reason: 'not mine' }, { id: 'F7', outcome: 'fixed', reason: 'nobody\'s' }, { id: 'F1', outcome: 'fixed', reason: 'first' }, { id: 'F1', outcome: 'not_fixed', reason: 'second' }] },
+    'close:security r1': closing('not_fixed', 'still there'),
+  } }, (r) => {
+    eq(r.result.status, 'needs-human'); matches(r.result.decision_request.question, /^Review rounds exhausted/)
+    deepEq(r.result.state.unresolved.map((f) => [f.id, f.outcome, f.close_reason]), [['F2', 'not_fixed', 'still there']])
+  }],
+  ['[exchange] the docs writer\'s and devops\' answers reach the finder, and an owner that returned nothing is shown as null', 'dev-team', { profile: profileWith({}), exec: T2R({ state: EXS() }), reviews: byLens({ correctness: [{ ...A1, file: 'docs/a.md' }, A1], security: [{ ...B1, file: 'Dockerfile' }] }), answers: { 'fix r1:docs': { summary: 'DOCS-ANSWER', files_changed: [] }, 'fix r1:devops': { summary: 'DEVOPS-ANSWER', files_changed: [], checks_passed: true }, 'fix r1:backend': null } }, (r) => {
+    eq(r.result.status, 'stage-done')
+    const answersIn = (label) => { const p = promptOf(r, label); return p.slice(p.indexOf('Owners\' answers to this fix round:')) }
+    contains(answersIn('close:correctness r1'), '"docs-writer": {\n    "summary": "DOCS-ANSWER"'); contains(answersIn('close:correctness r1'), '"dev:backend": null'); lacks(answersIn('close:correctness r1'), 'DEVOPS-ANSWER')
+    contains(answersIn('close:security r1'), '"devops": {\n    "summary": "DEVOPS-ANSWER"'); lacks(answersIn('close:security r1'), 'docs-writer')
+  }],
+  ['[exchange] an ad-hoc reviewer takes its second look and closes its finding through its brief', 'dev-team', { profile: profileWith({}), exec: T2R({ state: EXS({ plan: WITH_SQL }) }), reviews: byLens({ sql: [A1] }) }, (r) => {
+    eq(r.result.status, 'stage-done'); eq(closeLabels(r).join(','), 'close:sql r1'); deepEq(recheckLabels(r), [])
+    for (const label of ['review:sql r1', 'reread:sql r1', 'close:sql r1']) eq(promptOf(r, label).startsWith(`${opening('dev-team', '/plug')}${SPECIALISTS[1].brief}\n\n---\n\nProject: ${template.name}.`), true)
+    for (const word of ['`closed`', '`id`', '`outcome`', '`reason`', '`fixed`', '`not_fixed`', '`withdrawn`', '`findings`', '`severity`', '`failure_scenario`', '`verdict`', '`approve`', '`changes`']) contains(promptOf(r, 'close:sql r1'), word)
+  }],
+  ['[exchange] a finding with no finder in this launch is re-checked by a refuter after every fix round', 'dev-team', { profile: profileWith({}), exec: T2R({ rounds: 2, state: EXS({ unresolved: [OPEN[0], { ...B1, lens: 'ux', finder: 'ux' }], escalated: [{ file: 'backend/c.py', line: 2, severity: 'medium', summary: 'escalated', failure_scenario: 'e', lens: 'backend-challenge' }] }) }), reviews: () => [], answers: { 'recheck:a.py': inTurn({ fixed: false, reason: 'RECHECK-REASON' }, { fixed: true, reason: 'ok' }) } }, async (r) => {
+    eq(r.result.status, 'stage-done'); deepEq(closeLabels(r), []); eq(recheckLabels(r).sort().join(','), 'recheck:a.py,recheck:a.py,recheck:b.py,recheck:c.py')
+    contains(promptOf(r, 'recheck:a.py'), 'Current reports:\nDev reports:'); contains(promptOf(r, 'fix r2:backend'), 'RECHECK-REASON'); lacks(promptOf(r, 'fix r2:backend'), 'DEFECT-B')
+    eq(verdictOf(r, 1).counts.fixed, 2); deepEq(verdictOf(r, 2).lenses, {}); eq(verdictOf(r, 2).verdict, 'converged')
+    const nothing = await exchange({ unresolved: [OPEN[0]] }, { reviews: () => [], answers: { 'recheck:a.py': null } })
+    matches(nothing.result.decision_request.question, /^Review rounds exhausted/); eq(nothing.result.state.unresolved[0].fixed, false); eq(nothing.result.state.unresolved[0].recheck_reason, 'recheck failed')
+    // A recheck that throws is no answer either: 0.5.4 dropped the finding and ended clean.
+    const thrown = await exchange({ unresolved: [OPEN[0]] }, { reviews: () => [], answers: { 'recheck:a.py': failing } })
+    eq(thrown.result.status, 'needs-human'); eq(thrown.result.state.unresolved.length, 1)
+  }],
+  ['[no verdict] a reviewer that returns nothing from the cold read stops the stage before any refuter or fix', 'dev-team', { profile: profileWith({}), exec: T2R({ state: EXS({ unresolved: [OPEN[0]], plan: WITH_SQL }) }), reviews: byLens({ correctness: [A1], security: [B1] }), answers: { 'review:stack:python r1': null, 'review:sql r1': failing } }, async (r) => {
+    stoppedWithout(r, [['python', 'cold', 'returned nothing from the cold read'], ['sql', 'cold', 'returned nothing from the cold read']])
+    notIncludes(r.labels, 'reread:stack:python r1'); notIncludes(r.labels, 'reread:sql r1'); includes(r.labels, 'reread:security r1')
+    deepEq(r.result.state.unresolved.map((f) => [f.file, f.finder]), [['backend/a.py', undefined], ['backend/b.py', 'security']]); contains(JSON.stringify(r.result.state.unresolved), 'DEFECT-A')
+    eq(verdictOf(r, 1).counts.open, 2); eq(verdictOf(r, 1).lenses.correctness, 'changes')
+    const all = await exchange({}, { answers: Object.fromEntries(['correctness', 'security', 'stack:python', 'stack:fastapi'].map((p) => [`review:${p} r1`, null])) })
+    stoppedWithout(all, ['correctness', 'security', 'python', 'fastapi'].map((k) => [k, 'cold', 'returned nothing from the cold read'])); eq(all.calls.length, 4)
+    const finish = await runScenario(wf('dev-team'), { profile: profileWith({}), exec: { ...T2, stage: 'finish', state: all.result.state } })
+    eq(finish.result.status, 'needs-human'); eq(finish.calls.length, 0)
+  }],
+  ['[no verdict] a second look with no answer, no valid verdict, or changes and no finding stops the stage and loses nothing', 'dev-team', { profile: profileWith({}), exec: T2R({ state: EXS() }), reviews: byLens({ correctness: [A1] }), answers: { 'reread:correctness r1': failing, 'reread:stack:python r1': null, 'reread:security r1': { verdict: 'approve', findings: [B1] } } }, async (r) => {
+    stoppedWithout(r, [['correctness', 'second-look', 'returned no verdict from the second look'], ['python', 'second-look', 'returned no verdict from the second look']])
+    deepEq(r.result.state.unresolved.map((f) => f.summary), ['DEFECT-A', 'DEFECT-B'])
+    const invalid = await exchange({}, { cleanReview: true, answers: { 'reread:security r1': { verdict: 'fine', findings: [B1] } } })
+    stoppedWithout(invalid, [['security', 'second-look', 'returned no verdict from the second look']]); deepEq(invalid.result.state.unresolved.map((f) => f.summary), ['DEFECT-B'])
+    const empty = await exchange({}, { cleanReview: true, answers: { 'reread:security r1': { verdict: 'changes', findings: [] } } })
+    stoppedWithout(empty, [['security', 'second-look', 'asked for changes and listed no finding']])
+  }],
+  // A stack lens is the one reviewer whose finder key (`python`) differs from its label piece
+  // (`stack:python`): its finding must still come back to it, never to a refuter's recheck.
+  ['[close] a stack lens closes its own finding, in this launch and in the next', 'dev-team', { profile: profileWith({}), exec: T2R({ state: EXS() }), reviews: byLens({ 'stack:python': [A1] }) }, async (r) => {
+    eq(r.result.status, 'stage-done'); eq(closeLabels(r).join(','), 'close:stack:python r1'); eq(r.labels.some((l) => l.startsWith('recheck:')), false)
+    eq(verdictOf(r, 1).lenses.python, 'approve'); eq(fixFindings(r)[0].finder, 'python')
+    const open = await exchange({}, { reviews: byLens({ 'stack:python': [A1] }), notFixed: true })
+    eq(open.result.status, 'needs-human'); deepEq(open.result.state.unresolved.map((f) => [f.summary, f.finder, f.outcome]), [['DEFECT-A', 'python', 'not_fixed']]); eq(verdictOf(open, 1).lenses.python, 'changes')
+    const again = await exchange(open.result.state, { reviews: () => [] })
+    eq(again.result.status, 'stage-done'); eq(closeLabels(again).join(','), 'close:stack:python r1'); eq(again.labels.some((l) => l.startsWith('recheck:')), false)
+  }],
+  ['[no verdict] a closing call with no answer or no valid verdict keeps its findings open, and the next launch closes them', 'dev-team', { profile: profileWith({}), exec: T2R({ rounds: 2, state: EXS() }), reviews: byLens(TWO), answers: { 'close:correctness r1': null } }, async (r) => {
+    stoppedWithout(r, [['correctness', 'close', 'returned no verdict from the closing call']], 2)
+    deepEq(r.result.state.unresolved.map((f) => [f.summary, f.finder]), [['DEFECT-A', 'correctness']]); eq(verdictOf(r, 1).lenses.security, 'approve'); notIncludes(r.labels, 'fix r2:backend')
+    const again = await exchange(r.result.state, { reviews: () => [] })
+    eq(again.result.status, 'stage-done'); eq(closeLabels(again).join(','), 'close:correctness r1'); includes(again.labels, 'review:security r1'); includes(again.labels, 'reread:security r1'); eq(refuterLabels(again).join(','), 'verify:a.py')
+    const invalid = await exchange({}, { reviews: byLens({ correctness: [A1] }), answers: { 'close:correctness r1': closing('fixed', 'ok', { verdict: 'done', findings: [NEW] }) } })
+    stoppedWithout(invalid, [['correctness', 'close', 'returned no verdict from the closing call']], 1); deepEq(invalid.result.state.unresolved.map((f) => f.summary), ['DEFECT-A', 'DEFECT-NEW'])
+  }],
+  ['[no verdict] a handed finding without an outcome stops the stage; the other outcomes of that lens apply', 'dev-team', { profile: profileWith({}), exec: T2R({ state: EXS() }), reviews: byLens({ correctness: [A1, B1, { ...A1, line: 50, summary: 'DEFECT-C' }] }), answers: { 'close:correctness r1': { verdict: 'changes', findings: [], closed: [{ id: 'F1', outcome: 'fixed', reason: 'ok' }, { id: 'F2', outcome: 'withdrawn', reason: 'right' }] } } }, async (r) => {
+    stoppedWithout(r, [['correctness', 'close', 'left 1 finding(s) without an outcome']], 3)
+    deepEq(r.result.state.unresolved.map((f) => f.summary), ['DEFECT-C']); eq(r.result.summary.findings_withdrawn, 1); eq(verdictOf(r, 1).counts.fixed, 1)
+    // An outcome of round 1 does not stand in for the one round 2 did not get.
+    const later = await exchange({}, { rounds: 2, reviews: byLens({ correctness: [A1] }), answers: { 'close:correctness r1': closing('not_fixed'), 'close:correctness r2': { verdict: 'approve', findings: [] } } })
+    stoppedWithout(later, [['correctness', 'close', 'left 1 finding(s) without an outcome']], 1, 2); eq('outcome' in later.result.state.unresolved[0], false)
+  }],
+  ['[no verdict] a close that asks for changes while it settles everything is applied to nothing', 'dev-team', { profile: profileWith({}), exec: T2R({ state: EXS() }), reviews: byLens(TWO), answers: {
+    // The entry for the other lens's finding is no reason to believe the answer.
+    'close:correctness r1': { verdict: 'changes', findings: [], closed: [{ id: 'F1', outcome: 'withdrawn', reason: 'ok' }, { id: 'F2', outcome: 'not_fixed', reason: 'not mine' }] },
+  } }, (r) => {
+    stoppedWithout(r, [['correctness', 'close', 'asked for changes and listed no finding']], 2)
+    deepEq(r.result.state.unresolved.map((f) => [f.summary, f.outcome]), [['DEFECT-A', undefined]]); eq(r.result.summary.findings_withdrawn, 0)
+  }],
+  // Challenger: this stop can leave only findings on declared files in state.unresolved, which
+  // the exhausted-rounds stop never does. The short cut for answered findings must not then read
+  // a review that had no verdict as one that came out clean.
+  ['[no verdict] exec.proceed never turns a review without a verdict into a clean one', 'dev-team', { profile: declaring(SOURCES), exec: T2R({ state: EXS() }), reviews: byLens({ correctness: [ON_DECLARED.correctness[0]] }), answers: { 'review:security r1': null } }, async (r) => {
+    stoppedWithout(r, [['security', 'cold', 'returned nothing from the cold read']])
+    const relaunch = (stage) => runScenario(wf('dev-team'), { profile: declaring(SOURCES), exec: { ...T2, stage, proceed: true, state: r.result.state }, reviews: () => [] })
+    const review = await relaunch('review')
+    includes(review.labels, 'review:security r1'); includes(review.labels, 'reread:security r1')
+    const all = await relaunch('all')
+    includes(all.labels, 'review:security r1')
+  }],
+  // The stop without a verdict asked nothing about the finding it kept, so exec.proceed must not
+  // record it as answered either: raised again, it would then be dropped and never shown.
+  ['[no verdict] exec.proceed does not record a finding the user was never asked about as answered', 'dev-team', { profile: declaring(SOURCES), exec: T2R({ state: EXS() }), reviews: byLens({ correctness: [ON_DECLARED.correctness[0]] }), answers: { 'review:security r1': null } }, async (r) => {
+    stoppedWithout(r, [['security', 'cold', 'returned nothing from the cold read']])
+    const launch = (exec, reviews) => runScenario(wf('dev-team'), { profile: declaring(SOURCES), exec: { ...T2, proceed: true, ...exec }, reviews: byLens(reviews) })
+    const again = await launch({ stage: 'review', state: r.result.state }, { correctness: [ON_DECLARED.correctness[0]] })
+    eq(again.result.status, 'needs-human'); eq(again.result.state.reviewClean, false); eq(again.result.state.reviewVerdict.verdict, 'converged')
+    const [decision, ...more] = again.result.decision_request.context.needs_decision
+    eq(more.length, 0); contains(decision.question, 'CLAUDE.md: stale command'); lacks(decision.question, 'You already answered')
+    deepEq(again.result.state.history.filter((h) => h.phase === 'amendments-answered'), [])
+    const early = await launch({ stage: 'finish', state: r.result.state }, {})
+    deepEq(early.labels, []); eq(early.result.status, 'needs-human'); deepEq(early.result.state.unresolved.map((f) => f.summary), ['stale command'])
+    // Asked now, the answer closes it with no further call.
+    const closed = await launch({ stage: 'review', state: again.result.state }, {})
+    deepEq(closed.labels, []); eq(closed.result.status, 'stage-done'); eq(closed.result.state.reviewClean, true)
+  }],
+  // A state from before 0.6.0 holds no verdict. Its exhausted-rounds stop leaves code findings
+  // beside those on declared files and asks about none; its asking stop leaves only the latter.
+  ['[no verdict] exec.proceed on an older state closes a declared-file finding only when the user was asked about it', 'dev-team', { profile: declaring(SOURCES), exec: T2R({ state: EXS() }), cleanReview: true }, async () => {
+    const held = { ...ON_DECLARED.correctness[0], lens: 'correctness', refuted: false, verdict_reason: 'V' }
+    const launch = (unresolved, history) => runScenario(wf('dev-team'), { profile: declaring(SOURCES), exec: T2R({ proceed: true, state: EXS({ unresolved, history }) }), reviews: byLens({ correctness: [ON_DECLARED.correctness[0]] }) })
+    const open = await launch([OPEN[0], held], [{ phase: 'fix r1', reports: {}, findings: [OPEN[0]] }])
+    eq(open.result.status, 'needs-human'); deepEq(open.result.state.history.filter((h) => h.phase === 'amendments-answered'), [])
+    const [decision, ...more] = open.result.decision_request.context.needs_decision
+    eq(more.length, 0); contains(decision.question, 'CLAUDE.md: stale command'); lacks(decision.question, 'You already answered')
+    // The lead may hold back the `amendments` entry, so the answer counts with and without it.
+    for (const history of [[{ phase: 'amendments', findings: [held] }], []]) {
+      const answered = await launch([held], history)
+      deepEq(answered.labels, []); eq(answered.result.status, 'stage-done'); eq(answered.result.state.reviewClean, true)
+    }
+  }],
+  // Challenger: an outcome outside the three is no outcome.
+  ['[no verdict] an outcome the shape does not offer leaves the finding without one', 'dev-team', { profile: profileWith({}), exec: T2R({ state: EXS() }), reviews: byLens({ correctness: [A1] }), answers: { 'close:correctness r1': closing('resolved', 'done') } }, (r) => {
+    stoppedWithout(r, [['correctness', 'close', 'left 1 finding(s) without an outcome']], 1)
+    deepEq(r.result.state.unresolved.map((f) => [f.summary, f.outcome]), [['DEFECT-A', undefined]])
+  }],
+  // Challenger: the specialist answers after the lens of the same name, which gave no verdict.
+  ['[no verdict] a specialist named like a lens does not hide that the lens gave no verdict', 'dev-team', { profile: profileWith({}), exec: T2R({ state: EXS({ plan: { ...WITH_SQL, specialists: [{ ...SPECIALISTS[1], name: 'python' }] } }) }), reviews: () => [], answers: { 'review:stack:python r1': null } }, (r) => {
+    stoppedWithout(r, [['python', 'cold', 'returned nothing from the cold read']])
+  }],
+  // Challenger: what a later fix round tells the owner, and one judgement per defect two closers report.
+  ['[exchange] two lenses reporting one new defect at the close give one refuter call, and round 2 says where its findings come from', 'dev-team', { profile: profileWith({}), exec: T2R({ rounds: 2, state: EXS() }), reviews: byLens(TWO), answers: {
+    'close:correctness r1': closing('fixed', 'ok', { verdict: 'changes', findings: [NEW] }),
+    'close:security r1': closing('fixed', 'ok', { verdict: 'changes', findings: [{ ...NEW, severity: 'high', summary: 'DEFECT-NEW-HIGH' }] }),
+  } }, (r) => {
+    eq(r.result.status, 'stage-done'); eq(refuterLabels(r).filter((l) => l === 'verify:n.py').length, 1)
+    eq(closeLabels(r).filter((l) => l.endsWith(' r2')).join(','), 'close:security r2'); contains(promptOf(r, 'close:security r2'), 'DEFECT-NEW-HIGH')
+    contains(promptOf(r, 'fix r1:backend'), 'Independent review confirmed these findings')
+    const fix = promptOf(r, 'fix r2:backend')
+    lacks(fix, 'Independent review confirmed these findings'); contains(fix, 'close_reason'); contains(fix, 'new ones that fix created')
+  }],
+  ['[round verdict] the latest verdict outlives the history, and the summary has the contract\'s keys', 'dev-team', { profile: profileWith({}), exec: T2R({ state: EXS() }), reviews: byLens(TWO) }, async (r) => {
+    deepEq(Object.keys(r.result.summary), ['components', 'files_changed', 'challenges', 'escalations', 'findings_confirmed', 'findings_withdrawn', 'unresolved', 'review_clean', 'review_verdict', 'contract_tests', 'probes', 'tests_added', 'docs_files', 'docs_audited', 'qa_green', 'agents_used'])
+    eq(r.result.summary.findings_confirmed, 2)
+    const finish = await runScenario(wf('dev-team'), { profile: profileWith({}), exec: { ...T2, stage: 'finish', state: { ...r.result.state, history: [] } } })
+    eq(finish.result.status, 'accepted'); deepEq(finish.result.summary.review_verdict, r.result.state.reviewVerdict); eq(finish.result.summary.review_verdict.verdict, 'converged')
+    // A 0.5.4 state that ended clean holds no verdict and is not reviewed again.
+    const old = await runScenario(wf('dev-team'), { profile: profileWith({}), exec: { ...T2, stage: 'finish', state: reviewState(['backend'], { reviewClean: true }) } })
+    eq(old.result.status, 'accepted'); eq(old.result.summary.review_verdict, null); eq(old.labels.some((l) => l.startsWith('review:')), false)
+  }],
+  ['[round verdict] a finding on a declared file is counted as held, closed by no call, and the answer keeps the verdict', 'dev-team', { profile: declaring(SOURCES), exec: T2R({ state: EXS() }), reviews: byLens(ON_DECLARED) }, async (r) => {
+    eq(r.result.status, 'needs-human'); eq(r.result.decision_request.context.needs_decision.length, 2); eq(r.result.state.reviewClean, false)
+    deepEq(verdictOf(r, 1).counts, { ...ZERO, raised_cold: 3, confirmed: 3, fixed: 1, held: 2 }); eq(verdictOf(r, 1).verdict, 'converged')
+    deepEq(handedIds(promptOf(r, 'close:correctness r1')), ['F1']); lacks(promptOf(r, 'close:correctness r1').split('Owners\' answers')[0], 'stale command')
+    // Beside a lens with no verdict they stay open for the relaunch, and nothing asks for an answer on them yet.
+    const silent = await runScenario(wf('dev-team'), { profile: declaring(SOURCES), exec: T2R({ state: EXS() }), reviews: byLens(ON_DECLARED), answers: { 'close:correctness r1': null } })
+    stoppedWithout(silent, [['correctness', 'close', 'returned no verdict from the closing call']], 3)
+    deepEq(silent.result.state.unresolved.map((f) => f.summary), ['code bug', 'stale command', 'stale promise']); deepEq(silent.result.state.escalated, [])
+    eq(verdictOf(silent, 1).counts.held, 2); eq(verdictOf(silent, 1).counts.open, 1)
+    const answered = await runScenario(wf('dev-team'), { profile: declaring(SOURCES), exec: T2R({ state: r.result.state, proceed: true }) })
+    eq(answered.calls.length, 0); eq(answered.result.state.reviewClean, true); deepEq(answered.result.state.reviewVerdict, r.result.state.reviewVerdict)
+  }],
+  ['[round verdict] a round the frozen check interrupts has no verdict, and its findings keep their finder', 'dev-team', { profile: profileWith({}), exec: T2R({ state: EXS({ reviewVerdict: { round: 1, verdict: 'open' } }) }), reviews: byLens({ correctness: [A1] }), frozenFails: 'verify:fix r1' }, (r) => {
+    matches(r.result.decision_request.question, /^A frozen contract test was modified/); deepEq(r.result.state.history.map((h) => h.phase), ['fix r1']); deepEq(closeLabels(r), [])
+    eq(r.result.state.reviewVerdict, null); deepEq(r.result.state.unresolved.map((f) => [f.summary, f.finder]), [['DEFECT-A', 'correctness']])
+  }],
+
+  // ---- te: the review exchange, what the scenarios above leave open ----
+  // The stated verdict is a statement, the finding decides: `approve` beside a finding neither
+  // drops the finding nor is rewritten to `changes`, in the second look and at the close.
+  ['te: [exchange] a verdict is recorded as the lens stated it, and a finding beside `approve` still counts', 'dev-team', { profile: profileWith({}), exec: T2R({ state: EXS() }), reviews: byLens({ correctness: [A1] }), refuteAll: true, answers: { 'reread:correctness r1': { verdict: 'approve', findings: [] }, 'reread:security r1': { verdict: 'approve', findings: [B1] } } }, async (r) => {
+    eq(r.result.status, 'stage-done'); eq(verdictOf(r, 1).lenses.correctness, 'approve'); eq(verdictOf(r, 1).lenses.security, 'approve'); eq(verdictOf(r, 1).counts.refuted, 2)
+    const unfixed = await exchange({}, { reviews: byLens({ correctness: [A1] }), answers: { 'close:correctness r1': closing('not_fixed', 'GUARD-MISSING', { verdict: 'approve' }) } })
+    eq(unfixed.result.status, 'needs-human'); matches(unfixed.result.decision_request.question, /^Review rounds exhausted/)
+    deepEq(unfixed.result.state.unresolved.map((f) => [f.summary, f.close_reason]), [['DEFECT-A', 'GUARD-MISSING']])
+    eq(verdictOf(unfixed, 1).lenses.correctness, 'approve'); eq(verdictOf(unfixed, 1).verdict, 'open')
+    const added = await exchange({}, { reviews: byLens({ correctness: [A1] }), answers: { 'close:correctness r1': closing('fixed', 'ok', { findings: [NEW] }) } })
+    includes(refuterLabels(added), 'verify:n.py'); deepEq(added.result.state.unresolved.map((f) => f.summary), ['DEFECT-NEW']); eq(verdictOf(added, 1).lenses.correctness, 'approve'); eq(verdictOf(added, 1).verdict, 'open')
+  }],
+  ['te: [no verdict] an answer without its findings list is no answer, at each of the three calls', 'dev-team', { profile: profileWith({}), exec: T2R({ state: EXS() }), reviews: byLens({ correctness: [A1] }), answers: { 'review:security r1': {} } }, async (r) => {
+    stoppedWithout(r, [['security', 'cold', 'returned nothing from the cold read']]); notIncludes(r.labels, 'reread:security r1')
+    const second = await exchange({}, { reviews: byLens({ correctness: [A1] }), answers: { 'reread:correctness r1': { verdict: 'approve' } } })
+    stoppedWithout(second, [['correctness', 'second-look', 'returned no verdict from the second look']]); deepEq(second.result.state.unresolved.map((f) => f.summary), ['DEFECT-A'])
+    // What a second look with no valid verdict adds is kept, so the counts say it was raised.
+    const unstated = await exchange({}, { cleanReview: true, answers: { 'reread:security r1': { verdict: 'fine', findings: [B1] } } })
+    deepEq(verdictOf(unstated, 1).counts, { ...ZERO, raised_with_reports: 1, open: 1 })
+    const close = await exchange({}, { reviews: byLens({ correctness: [A1] }), answers: { 'close:correctness r1': closing('fixed', 'ok', { findings: undefined }) } })
+    stoppedWithout(close, [['correctness', 'close', 'returned no verdict from the closing call']], 1); deepEq(close.result.state.unresolved.map((f) => f.summary), ['DEFECT-A'])
+  }],
+  // One silent closer beside a lens that answered in full and a recheck that failed: nothing of the
+  // other two is lost, and the new finding waits unjudged for the next launch.
+  ['te: [no verdict] a silent close keeps the not fixed, the rechecked and the new findings of the others open', 'dev-team', { profile: profileWith({}), exec: T2R({ rounds: 2, state: EXS({ unresolved: [OPEN[0]] }) }), reviews: byLens({ correctness: [{ ...A1, line: 30 }], security: [B1] }), answers: { 'close:correctness r1': null, 'close:security r1': closing('not_fixed', 'still there', { findings: [NEW] }), 'recheck:a.py': { fixed: false, reason: 'RECHECK-REASON' } } }, async (r) => {
+    eq(r.labels.includes('fix r2:backend') || refuterLabels(r).includes('verify:n.py'), false)
+    eq(r.result.status, 'needs-human'); deepEq(r.result.decision_request.context.no_verdict, [{ lens: 'correctness', step: 'close', reason: 'returned no verdict from the closing call' }])
+    deepEq(r.result.state.unresolved.map((f) => [f.summary, f.finder, f.close_reason || f.recheck_reason]), [['DEFECT-A', 'correctness', undefined], ['DEFECT-B', 'security', 'still there'], ['open one', undefined, 'RECHECK-REASON'], ['DEFECT-NEW', 'security', undefined]])
+    const { lenses, counts } = verdictOf(r, 1)
+    deepEq(lenses, { correctness: null, security: 'changes', python: 'approve', fastapi: 'approve' }); deepEq(counts, { ...ZERO, raised_cold: 2, raised_at_close: 1, confirmed: 3, open: 4 })
+    // The relaunch judges all four and each goes back to the one that closes it.
+    const again = await exchange(r.result.state, { reviews: () => [] })
+    eq(again.result.status, 'stage-done'); eq(refuterLabels(again).length, 4); eq(closeLabels(again).sort().join(','), 'close:correctness r1,close:security r1'); eq(recheckLabels(again).join(','), 'recheck:a.py')
+  }],
+  ['te: [exchange] the majority of the votes decides, for a cold finding and for one raised at the close', 'dev-team', { profile: profileWith({}), exec: T2R({ refute_votes_high: 3, state: EXS() }), reviews: byLens({ correctness: [{ ...A1, severity: 'high' }], security: [{ ...B1, severity: 'high' }] }), answers: { 'verify:a.py v1': { refuted: true, reason: 'NO-1' }, 'verify:b.py v1': { refuted: true, reason: 'NO-1' }, 'verify:b.py v3': { refuted: true, reason: 'NO-3' } } }, async (r) => {
+    eq(r.result.status, 'stage-done'); eq(refuterLabels(r).length, 6); deepEq(fixFindings(r).map((f) => f.summary), ['DEFECT-A'])
+    deepEq(r.result.state.history[0].refuted.map((f) => [f.summary, f.verdict_reason]), [['DEFECT-B', 'NO-1 | r | NO-3']])
+    const late = await runScenario(wf('dev-team'), { profile: profileWith({}), exec: T2R({ refute_votes_high: 3, state: EXS() }), reviews: byLens(TWO), refutes: 'DEFECT-B', answers: {
+      'close:correctness r1': closing('fixed', 'ok', { verdict: 'changes', findings: [{ ...NEW, severity: 'high' }, { ...NEW, severity: 'high' }] }), 'verify:n.py v2': { refuted: true, reason: 'NO-2' }, 'verify:n.py v3': { refuted: true, reason: 'NO-3' } } })
+    eq(late.result.status, 'stage-done'); eq(refuterLabels(late).filter((l) => l.startsWith('verify:n.py')).join(','), 'verify:n.py v1,verify:n.py v2,verify:n.py v3')
+    // Raw findings are counted before the merge, and the two batches of refuted ones add up in one entry.
+    deepEq(verdictOf(late, 1).counts, { ...ZERO, raised_cold: 2, raised_at_close: 2, refuted: 2, confirmed: 1, fixed: 1 })
+    deepEq(late.result.state.history.filter((h) => h.phase === 'review r1').map((h) => h.refuted.map((f) => f.summary)), [['DEFECT-B', 'DEFECT-NEW']])
+  }],
+  ['te: [exchange] a finding withdrawn in round 2 is recorded in that round and counted', 'dev-team', { profile: profileWith({}), exec: T2R({ rounds: 2, state: EXS() }), reviews: byLens({ correctness: [A1, B1] }), answers: {
+    'close:correctness r1': (prompt) => ({ verdict: 'changes', findings: [], closed: handedIds(prompt).map((id) => ({ id, outcome: id === 'F1' ? 'withdrawn' : 'not_fixed', reason: `R1-${id}` })) }), 'close:correctness r2': closing('withdrawn', 'R2') } }, (r) => {
+    eq(r.result.status, 'stage-done'); deepEq(handedIds(promptOf(r, 'close:correctness r2')), ['F2'])
+    deepEq(['review r1', 'review r2'].map((phase) => r.result.state.history.filter((h) => h.phase === phase).flatMap((h) => h.withdrawn.map((f) => [f.summary, f.close_reason]))), [[['DEFECT-A', 'R1-F1']], [['DEFECT-B', 'R2']]])
+    eq(r.result.summary.findings_withdrawn, 2); eq(verdictOf(r, 2).counts.withdrawn, 1)
+  }],
+  ['te: [exchange] a finder is the lens that answered, whatever its finding claims', 'dev-team', { profile: profileWith({}), exec: T2R({ state: EXS() }), reviews: byLens({ correctness: [{ ...A1, finder: 'security', lens: 'security' }] }) }, (r) => {
+    eq(r.result.status, 'stage-done'); eq(closeLabels(r).join(','), 'close:correctness r1'); deepEq(fixFindings(r).map((f) => [f.lens, f.finder]), [['correctness', 'correctness']])
+  }],
+  // The stamp of the leading copy decides who closes a carried finding that a lens raised again.
+  ['te: [merge] a carried finding raised again is closed by the finder of its most severe copy, or by a recheck when that copy has none', 'dev-team', { profile: profileWith({}), exec: T2R({ state: EXS({ unresolved: [OPEN[0]] }) }), reviews: byLens({ security: [{ ...A1, severity: 'high' }] }) }, async (r) => {
+    eq(r.result.status, 'stage-done'); eq(closeLabels(r).join(','), 'close:security r1'); deepEq(recheckLabels(r), []); contains(promptOf(r, 'close:security r1'), 'open one')
+    const carriedLeads = await exchange({ unresolved: [{ ...OPEN[0], severity: 'high' }] }, { reviews: byLens({ security: [A1] }) })
+    eq(carriedLeads.result.status, 'stage-done'); deepEq(closeLabels(carriedLeads), []); eq(recheckLabels(carriedLeads).join(','), 'recheck:a.py'); contains(promptOf(carriedLeads, 'recheck:a.py'), 'DEFECT-A')
+  }],
+  // The verifier can send a stray file back to the same dev between the fix and the close: what
+  // the finder reads is the answer to its finding, not the answer about the stray file.
+  ['te: [exchange] a scope repair between the fix and the close does not replace the owner\'s answer', 'dev-team', { profile: profileWith({}), exec: T2R({ state: EXS() }), reviews: byLens({ correctness: [A1] }), answers: {
+    'fix r1:backend': { summary: 'FIX-ANSWER', files_changed: [], checks_passed: true, rebuttals: ['FIX-REBUTTAL'] },
+    'verify:fix r1': { runs: [{ command: 'scope', exit_code: 1, output_tail: 'out of scope: stray.cfg' }], all_passed: false },
+    'verify:fix r1-scope:backend': { summary: 'SCOPE-ANSWER', files_changed: [], checks_passed: true, rebuttals: [] },
+  } }, (r) => {
+    eq(r.result.status, 'stage-done'); includes(r.labels, 'verify:fix r1-scope:backend')
+    contains(promptOf(r, 'close:correctness r1'), 'FIX-REBUTTAL'); lacks(promptOf(r, 'close:correctness r1'), 'SCOPE-ANSWER')
+  }],
+  ['te: [round verdict] a defect the fix created in a declared file waits for the user: no id, no fix, no second close', 'dev-team', { profile: declaring(SOURCES), exec: T2R({ rounds: 2, state: EXS() }), reviews: byLens({ correctness: [A1] }), answers: { 'close:correctness r1': closing('fixed', 'ok', { verdict: 'changes', findings: [ON_DECLARED.correctness[0]] }) } }, (r) => {
+    eq(r.result.status, 'needs-human'); eq(r.result.state.reviewClean, false)
+    const [decision, ...more] = r.result.decision_request.context.needs_decision
+    eq(more.length, 0); contains(decision.question, 'stale command')
+    notIncludes(r.labels, 'fix r2:backend'); eq(closeLabels(r).join(','), 'close:correctness r1')
+    deepEq(verdictOf(r, 1).counts, { ...ZERO, raised_cold: 1, raised_at_close: 1, confirmed: 2, fixed: 1, held: 1 }); eq(verdictOf(r, 1).verdict, 'converged')
+  }],
+  // Interrupted in round 2, after round 1 ended: the verdict of round 1 stays the latest one. The
+  // finding that waits for the user is carried in state.escalated and is judged afresh.
+  ['te: [round verdict] a round 2 the frozen check interrupts leaves the verdict of round 1, and the relaunch judges everything afresh', 'dev-team', { profile: declaring(SOURCES), exec: T2R({ rounds: 2, state: EXS() }), reviews: byLens({ correctness: [A1, ON_DECLARED.correctness[0]] }), notFixed: true, frozenFails: 'verify:fix r2' }, async (r) => {
+    matches(r.result.decision_request.question, /^A frozen contract test was modified/); eq(r.result.state.reviewClean, false)
+    deepEq(r.result.state.history.map((h) => h.phase), ['fix r1', 'verdict r1', 'fix r2']); eq(r.result.state.reviewVerdict.round, 1); eq(r.result.state.reviewVerdict.verdict, 'open')
+    const again = await runScenario(wf('dev-team'), { profile: declaring(SOURCES), exec: T2R({ state: r.result.state }), reviews: () => [] })
+    eq(refuterLabels(again).sort().join(','), 'verify:CLAUDE.md,verify:a.py')
+    for (const p of refuterPrompts(again)) for (const key of ['"refuted"', '"verdict_reason"', '"fixed"', '"recheck_reason"', '"id"', '"outcome"', '"close_reason"']) lacks(p, key)
+    eq(again.result.decision_request.context.needs_decision.length, 1); eq(closeLabels(again).join(','), 'close:correctness r1')
+  }],
+  ['te: [round verdict] the count of confirmed findings is the same with and without the verdict entries', 'dev-team', { profile: profileWith({}), exec: T2R({ rounds: 2, state: EXS() }), reviews: byLens(TWO), answers: { 'close:correctness r1': closing('not_fixed') } }, async (r) => {
+    const finish = (history) => runScenario(wf('dev-team'), { profile: profileWith({}), exec: { ...T2, stage: 'finish', state: { ...r.result.state, history } } })
+    const { history } = r.result.state
+    const without = history.filter((h) => !h.phase.startsWith('verdict')); eq(history.length - without.length, 2)
+    eq((await finish(history)).result.summary.findings_confirmed, 3); eq((await finish(without)).result.summary.findings_confirmed, 3)
+  }],
+  ['te: [exchange] each call of the exchange is shown under its phase', 'dev-team', { profile: profileWith({}), exec: T2R({ state: EXS({ unresolved: [OPEN[0]], plan: WITH_SQL }) }), reviews: byLens({ security: [B1], sql: [NEW] }) }, (r) => {
+    eq(r.result.status, 'stage-done')
+    const shown = { 'review:security r1': 'Review', 'review:sql r1': 'Review', 'reread:security r1': 'Review', 'reread:sql r1': 'Review', 'verify:b.py': 'Verify', 'fix r1:backend': 'Fix', 'verify:fix r1': 'Fix', 'close:security r1': 'Verify', 'close:sql r1': 'Verify', 'recheck:a.py': 'Verify' }
+    deepEq(Object.fromEntries(Object.keys(shown).map((l) => [l, (r.calls.find((c) => c.label === l) || {}).phase])), shown); deepEq(r.phases, ['Review', 'Verify', 'Fix'])
   }],
 
   // ---- the constitution in every agent call (the invariant itself runs in runScenario) ----
@@ -1049,9 +1478,25 @@ const cases = [
     const fresh = await runScenario(wf('dev-team'), { profile: declaring(SOURCES), exec: T2R({ state, proceed: true }), reviews: byLens({ correctness: [...ON_DECLARED.correctness, { ...ON_DECLARED.correctness[0], line: 40, summary: 'another line' }] }) })
     eq(fresh.result.status, 'needs-human'); eq(fresh.result.decision_request.context.needs_decision.length, 1); contains(fresh.result.decision_request.context.needs_decision[0].question, 'another line')
   }],
+  // Changed expectation (0.6.0): the finder is asked about the code finding only, in place of one recheck.
   ['[project constitution] exhausted rounds keep the findings on declared files open beside the code', 'dev-team', { profile: declaring(SOURCES), exec: T2R({ state: reviewState(['backend']) }), reviews: byLens(ON_DECLARED), notFixed: true }, (r) => {
     matches(r.result.decision_request.question, /^Review rounds exhausted/); eq(r.result.decision_request.context.needs_decision, undefined)
-    eq(r.result.state.unresolved.map((f) => f.summary).sort().join(','), 'code bug,stale command,stale promise'); eq(recheckLabels(r).length, 1)
+    eq(r.result.state.unresolved.map((f) => f.summary).sort().join(','), 'code bug,stale command,stale promise'); deepEq(recheckLabels(r), [])
+    eq(closeLabels(r).join(','), 'close:correctness r1'); deepEq(handedIds(promptOf(r, 'close:correctness r1')), ['F1'])
+  }],
+  // The same rule at the other stop that ends open: exhausted rounds asked nothing about the
+  // findings they kept on declared files, so exec.proceed must not record them as answered.
+  ['[project constitution] exec.proceed after exhausted rounds closes no finding on a declared file', 'dev-team', { profile: declaring(SOURCES), exec: T2R({ state: EXS() }), reviews: byLens(ON_DECLARED), notFixed: true }, async (r) => {
+    matches(r.result.decision_request.question, /^Review rounds exhausted/); eq(r.result.decision_request.context.needs_decision, undefined)
+    eq(r.result.state.reviewVerdict.verdict, 'open'); eq(Object.values(r.result.state.reviewVerdict.lenses).includes(null), false)
+    for (const stage of ['review', 'all']) {
+      const again = await runScenario(wf('dev-team'), { profile: declaring(SOURCES), exec: { ...T2, stage, proceed: true, state: r.result.state }, reviews: byLens(ON_DECLARED) })
+      includes(again.labels, 'review:correctness r1'); includes(again.labels, 'reread:correctness r1')
+      deepEq(again.result.state.history.filter((h) => h.phase === 'amendments-answered'), [])
+      eq(again.result.status, 'needs-human'); eq(again.result.state.reviewClean, false)
+      const questions = again.result.decision_request.context.needs_decision.map((d) => d.question)
+      eq(questions.length, 2); contains(questions.join('\n'), 'stale command'); contains(questions.join('\n'), 'stale promise'); lacks(questions.join('\n'), 'You already answered')
+    }
   }],
   ['[project constitution] only the declared file is held: a file of the same name in a component goes to its dev', 'dev-team', { profile: declaring(SOURCES), exec: T2R({ state: reviewState(['backend']) }), reviews: byLens({ correctness: [{ file: 'backend/CLAUDE.md', line: 2, severity: 'low', summary: 'nested', failure_scenario: 'f' }] }) }, async (r) => {
     eq(r.result.status, 'stage-done'); contains(promptOf(r, 'fix r1:backend'), 'nested')
@@ -1411,11 +1856,12 @@ const cases = [
       eq(promptOf(launched, 'profile').startsWith(`${opening(script, '/plug')}Read the file .claude/conclave.json`), true)
     }
   }],
+  // Changed expectation (0.6.0): an ad-hoc reviewer also takes a second look and may close a finding.
   ['[constitution] briefs_from_files: every role call reads its role file', 'dev-team', { profile: profileWith({}), exec: { ...T3, briefs_from_files: true }, specialists: true }, async (r) => {
     const p = await runScenario(wf('plan-team'), { profile: profileWith({}), exec: { ...PT, briefs_from_files: true } })
     const v = await runScenario(wf('review-team'), { profile: profileWith({}), exec: { ...RT, briefs_from_files: true } })
     eq(r.result.status, 'accepted'); eq(p.labels.join(','), 'analysis,pm,architect'); eq(v.calls.length > 3, true)
-    const adhoc = (c) => c.label === 'consult:tz' || c.label.startsWith('review:sql')
+    const adhoc = (c) => c.label === 'consult:tz' || /^(review|reread|close):sql /.test(c.label)
     for (const c of [...r.calls.filter((c) => !adhoc(c)), ...p.calls, ...v.calls]) {
       eq(c.agentType, undefined); eq(c.prompt.startsWith('First read the file /plug/agents/'), true); eq(ROLES.has(fallbackRole(c.prompt)), true)
     }

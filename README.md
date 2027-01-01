@@ -35,7 +35,7 @@ claude plugin install conclave@conclave
 1. Once per project: `/conclave:init`. Review the generated `.claude/conclave.json`, fill
    the `TODO` values (stakes, threat model, pitfalls), fix any command it could not verify.
 2. `/conclave <task>`. The lead prints a triage line such as
-   `Tier T2 · backend · ~9 agents · opus×7 sonnet×2 · pace plan · build → review → finish`
+   `Tier T2 · backend · ~20 agents · opus×16 sonnet×4 · pace plan · build → review → finish`
    and writes a plan document to `docs/plans/<date>-<slug>.md`. The document leads with
    an Analysis (request, current state with file references, constraints, unknowns),
    then the functional spec (why, goals, non-goals, acceptance criteria, the decisions
@@ -64,6 +64,9 @@ claude plugin install conclave@conclave
    what the document says. `--pace auto` also pauses only on decisions. A profile that
    sets `pace` keeps that value. A T1 task gets a short plan and the same approval before
    the change; T0 has none.
+   In the review stage each reviewer reads the change before it sees the dev's report, closes
+   its own findings after the fix, and each round ends `converged` or `open`
+   ([the review exchange](docs/explanation/review-findings.md#the-review-exchange)).
 5. A session can end between stages. `/conclave:continue` (or `/conclave` with no task)
    resumes at the next stage from the document and the run state in `.claude/conclave/`.
 6. When the finish stage reports `ready_to_commit`, the lead proposes commits in the

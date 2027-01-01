@@ -49,9 +49,12 @@ own [articles](../reference/constitution.md).
 ## When a run stops on a declared file
 
 A finding on a declared file, or a scope check that lists one, stops the run with one question
-per finding. Change or restore the file yourself, or leave it as it is; the lead then
-relaunches. After your answer about a change to the file, later scope checks and QA accept it,
-so **they no longer report edits to it**, an agent's included.
+per finding. During the review the question comes only once the
+[review has converged](../reference/exec.md#stops-about-the-projects-constitution); after a
+stop that ended open, the review runs again first. Change or restore the file yourself, or
+leave it as it is; the lead then relaunches. After your answer about a change to the file,
+later scope checks and QA accept it, so **they no longer report edits to it**, an agent's
+included.
 
 ## When it fails
 

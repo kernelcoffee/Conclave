@@ -119,7 +119,16 @@
   the sums in the state a run hands back; the check is first run on known-bad variants as well;
 - the dev's rule on a wrong contract, the verifier's on a command that cannot run, the plan template's
   Contracts placeholder and the lead's lines on an interface at T2, on refuted findings and on a state too
-  large to pass say what the articles they once contradicted say; the check is first run on known-bad
+  large to pass say what the articles they once contradicted say; the lead, the continue skill, the
+  refuter, the dev and the plan template describe the review loop as a cold read, a second look, a close
+  by the finder and a verdict per round; the check is first run on known-bad variants as well;
+- each of the five reviewer files has a `## Re-read mode` section, the same text in all five, between the
+  shortcut checklist and `## How you report`, entered only when the task asks for it; that section and the
+  re-read paragraph of `## How you report` name every field and value of the workflow's REREAD shape, and
+  `## How you report` still opens with the default findings sentence; the check is first run on known-bad
+  variants as well;
+- the `summary` keys dev-team.js returns and the list of them in docs/reference/exec.md are the sixteen
+  written here; a failure names the missing and the extra keys; the check is first run on known-bad
   variants as well;
 - /conclave:init keeps the values the user filled in and copies a profile git cannot give back before
   `--force` overwrites it, under the directory git is told to ignore; the git command it asks with is run
@@ -5265,28 +5274,87 @@ if len(errors) == errors_before_wording:
 # Lines of the roles and of the plan template that once contradicted an article: a wrong contract was
 # corrected on one side only (`contracts-first`), an interface of one component had no place to be written
 # (`contracts-first`), a command that never ran was reported as a failure, and a refuted finding never
-# reached the user (`honest-report`). The last entry keeps the user's answers when a state is cut down.
+# reached the user (`honest-report`). `Every return carries` also keeps the user's answers when a state is
+# cut down. The review loop's lines are here for the same article: a finding its finder withdrew, or a round
+# that ended without a verdict, must reach the user, and the reviewers judge against the spec as last edited.
 TWO_STAGES = "## T2 and T3: run the team, one stage at a time"
+# The lead copies the example triage line, so its count is the one its own estimate gives for three lenses.
+# opus: dev, challenger, dev answer, 2 x 3 review calls, 3 refuters, fix, 2 closing calls, test-engineer.
+# sonnet: qa, and the verifier after Build, after Challenge and after the fix round.
+TRIAGE_COUNT = "~20 agents · opus×16 sonnet×4"
 ARTICLE_WORDING = [
     ("agents/dev.md", "## Rules", "- Build from the contract", [
         "ambiguous, take the reading that stays inside its text and report it under `deviations`",
         "wrong, build what it says or stop on that point, and report it under `handoff`", "both sides change together"]),
+    ("agents/dev.md", "## Rules", "- A challenger will try", [
+        "The reviewer that raised a finding reads your rebuttal against the code",
+        "withdraws the finding when the code bears your reason out", "otherwise sends it back to you with its own reason"]),
+    ("agents/refuter.md", "## Re-check mode", "This mode is for", [
+        "a fixed finding that no reviewer of the run stands behind", "a challenger's escalation",
+        "a finding carried from an earlier run whose `finder` is missing or is no reviewer of this run",
+        "the reviewer that raised a finding closes its own",
+        "`fixed` is true only when it is not"]),
     ("agents/verifier.md", "## Rules", "- A command that cannot run", [
         "has not passed", "Report it as not run", "a non-zero placeholder when there was none",
         "start `output_tail` with `not run:` and the reason"]),
+    (PLAN_TEMPLATE_REL, None, "- **Tier:**", [TRIAGE_COUNT]),
     (PLAN_TEMPLATE_REL, "### Contracts", "<Per pair of components", ['"(none)" when nothing crosses a boundary']),
-    (LEAD_REL, "## The plan document", "From then on the document is kept current", ["findings refuted"]),
-    (LEAD_REL, TWO_STAGES, "| `review` |", ["refuted ones with their reasons in `state.history`"]),
+    (PLAN_TEMPLATE_REL, "## Log", "- <YYYY-MM-DD>", ["finding confirmed, fixed, refuted or withdrawn", "verdict of a review round"]),
+    (CONTINUE_REL, "## Steps", "3. Re-read the Briefs section", [
+        "Before a launch that runs the review (`review` or `all`), when the saved state holds a spec",
+        "the Goals and Acceptance sections", "into `state.spec.goals` and `state.spec.acceptance`",
+        "one string per item with the checkbox mark dropped", "Pass `state` otherwise unchanged"]),
+    (LEAD_REL, "## Triage", "Tier T2 · backend", [TRIAGE_COUNT, "review(correctness, security, stack)"]),
+    (LEAD_REL, "## Triage", "Agent estimate:", [
+        "one refuter per finding (assume 3)", "test-engineer, qa, and the verifier calls",
+        "two review calls per lens (the cold read, then the second look with the dev reports)",
+        "one closing call per lens that raised a confirmed finding per fix round",
+        "a second fix round repeats the fix, the verifier and the closing calls, never the two review calls",
+        # a count printed without these is exceeded with no explanation
+        "every fix round can add two kinds of refuter call", "one recheck per fixed finding that no lens of the run raised",
+        # a relaunch keeps `finder`, so the lens that raised a carried finding closes it with no recheck
+        "a finding carried from an earlier run whose `finder` is missing or is no reviewer of this run",
+        "the refuters of each new finding a closing call raises"]),
+    (LEAD_REL, "## Model policy", "The verifier runs", [
+        "after Build, after Challenge, after every Fix round and after the fixes for bugs the test engineer proved",
+        "Count the first three in the estimate"]),
+    (LEAD_REL, "## The plan document", "From then on the document is kept current", [
+        "findings refuted", "findings withdrawn", "each round's verdict"]),
+    (LEAD_REL, TWO_STAGES, "| `review` |", [
+        "per lens a cold read, then a second look with the dev reports", "the finder's close of each fixed finding",
+        "a verdict per round", "refuted ones with their reasons in `state.history`",
+        "the withdrawn ones beside them and each round's verdict"]),
     (LEAD_REL, TWO_STAGES, "Every return carries", [
         "you may hold back entries of `state.history`", "Never hold back an `amendments-answered` entry",
-        "nor anything else in the state", "name in Log what you held back"]),
+        "nor anything else in the state", "name in Log what you held back",
+        "`state.spec.goals` and `state.spec.acceptance`, which you refresh in the same way from its Goals and Acceptance sections",
+        "before a launch that runs the review, when the state holds a spec", "one string per item with the checkbox mark dropped"]),
     (LEAD_REL, TWO_STAGES, "- T2: `brief`", [
         "For a new or changed interface, write its shape, validation and errors under Contracts, in the brief and, as a clarification, in `task`",
         # the script shows the reviewers and refuters the task and the contracts of a planned run, never the brief
         "the reviewers and refuters are shown `task`, not the brief", "and keep `docs`"]),
     (LEAD_REL, TWO_STAGES, "- `stage-done`", [
         "whatever its `status`, report each finding it refuted", "in one line with its reason",
-        "name any whose reason is `refuter failed`, since nobody judged it"]),
+        "name any whose reason is `refuter failed`, since nobody judged it",
+        "Report each finding its finder withdrew (key `withdrawn` in the same entries) in one line with its `close_reason`",
+        "give each round's verdict from the `verdict rN` entries", "`converged` or `open`", "what each lens stated",
+        "(null when it gave no verdict)", "and the counts", "`summary.review_verdict` holds the latest one",
+        # history outlives a launch and its round numbers do not: two `verdict r1` would contradict each other
+        "For refuted, withdrawn and verdict entries alike, report only those this launch added",
+        "after the entries of the `state` you passed in"]),
+    (LEAD_REL, TWO_STAGES, "- **Then `build`", [
+        "before a launch that runs the review (`review` or `all`) on a state that holds a spec",
+        "`state.spec.goals` and `state.spec.acceptance` from its Goals and Acceptance sections"]),
+    # a lens without a verdict is run again: with `exec.proceed` the relaunch would skip the stops that wait for the user
+    (LEAD_REL, TWO_STAGES, "- `needs-human`", [
+        "a lens that gave no verdict, or exhausted review rounds: the choices are the ones the question names",
+        "a lens that gave no verdict, or a choice the question names), relaunch without `exec.proceed`",
+        # the same key holds confirmed findings at the exhausted-rounds stop
+        "`unresolved_findings` also holds findings no refuter judged in that launch",
+        "all those raised when it came in round 1, the new ones when it came at the close",
+        "the entries without a `verdict_reason`", "show and log them as raised and not yet judged, never as confirmed",
+        "the relaunch judges them",
+        "`state.spec.goals` and `state.spec.acceptance` too when the relaunch runs the review and the state holds a spec"]),
 ]
 errors_before_articles = len(errors)
 bad_articles = 0
@@ -5306,7 +5374,215 @@ for problem in project_wording_problems({rel: (PLUGIN / rel).read_text() for rel
                                         ARTICLE_WORDING):
     fail(problem)
 if len(errors) == errors_before_articles:
-    ok(f"the role lines that contradicted an article say what it says ({bad_articles} bad variants rejected)")
+    ok(f"the role lines that contradicted an article say what it says, and those of the review loop describe it "
+       f"({bad_articles} bad variants rejected)")
+
+
+# The workflow asks a reviewer for a second look and for a close, and reads the answer by these names
+# (REREAD in dev-team.js). They are written out here, not read from the script, so that neither side can
+# rename one alone. A reviewer outside that workflow gets a plain task and must still return findings, and
+# a run mixes the five lenses, so the text is the same in each.
+REVIEWER_RELS = [f"agents/{name}.md" for name in
+                 ("reviewer-correctness", "reviewer-security", "reviewer-conventions", "reviewer-stack", "ux")]
+CHECKLIST_HEADING, REREAD_HEADING, REPORT_HEADING = "## Shortcut checklist", "## Re-read mode", "## How you report"
+REREAD_TOKENS = ["verdict", "approve", "changes", "findings", "closed", "id", "outcome", "fixed", "not_fixed", "withdrawn", "reason"]
+REREAD_RULES = ["only when your task asks for it", "in any other task you return findings",
+                "Read each report against the code", "only what that reveals and the code confirms",
+                "You cannot withdraw or reword a finding you already raised", "Read the code as it is now",
+                "give every `id` one entry in `closed`",
+                "`fixed` when the failure scenario is no longer reachable and the fix is complete and not a shortcut",
+                "`withdrawn` only when the owner rebutted the finding and the code bears the rebuttal out",
+                "`not_fixed` otherwise, with the reason the owner must read to finish the work",
+                "only for a defect the fix created",
+                "`approve` when nothing of your own is open, `changes` otherwise",
+                "Open after a second look is every finding you raised, in either read",
+                "open after a close is each `not_fixed` and each new finding",
+                "`changes` with nothing open, or an `id` left without an outcome, counts as no verdict, and the run stops on it"]
+REPORT_OPENING = "For each finding give: `file`, `line`, `severity` ("
+REREAD_RETURN = "In re-read mode return"
+
+
+def reread_problems(texts):
+    """Every way the reviewer files (relative path -> text) break the re-read mode they share."""
+    problems, modes, returns = [], {}, {}
+    for rel, text in texts.items():
+        lines = [line.rstrip() for line in text.splitlines()]
+        headings = [line for line in lines if line.startswith("## ")]
+        if REREAD_HEADING not in headings:
+            problems.append(f"{rel}: no `{REREAD_HEADING}` section")
+        else:
+            at = headings.index(REREAD_HEADING)
+            if headings[max(at - 1, 0):at + 2] != [CHECKLIST_HEADING, REREAD_HEADING, REPORT_HEADING]:
+                problems.append(f"{rel}: `{REREAD_HEADING}` is not between `{CHECKLIST_HEADING}` and `{REPORT_HEADING}`")
+            modes[rel] = "\n".join(section(lines, REREAD_HEADING)).strip()
+            problems += [f"{rel}: `{REREAD_HEADING}` does not name `{token}`" for token in REREAD_TOKENS if f"`{token}`" not in modes[rel]]
+            problems += [f"{rel}: `{REREAD_HEADING}` does not say {rule!r}" for rule in REREAD_RULES if rule not in modes[rel]]
+        report = [line for line in section(lines, REPORT_HEADING) or [] if line]
+        if not report or not report[0].startswith(REPORT_OPENING):
+            problems.append(f"{rel}: `{REPORT_HEADING}` does not open with the default findings sentence")
+        returned = next((line for line in report if line.startswith(REREAD_RETURN)), None)
+        if returned is None:
+            problems.append(f"{rel}: `{REPORT_HEADING}` has no paragraph starting {REREAD_RETURN!r}")
+        else:
+            returns[rel] = returned
+            problems += [f"{rel}: the re-read paragraph does not name `{token}`" for token in REREAD_TOKENS if f"`{token}`" not in returned]
+    for what, found in ((f"`{REREAD_HEADING}`", modes), ("the re-read paragraph", returns)):
+        # the text most files hold is the reference, so the file named is the one that differs
+        shared = max(found.values(), key=list(found.values()).count, default=None)
+        problems += [f"{rel}: {what} differs from the other reviewer files" for rel, text in found.items() if text != shared]
+    return problems
+
+
+REREAD_NAMES = ", ".join(f"`{token}`" for token in REREAD_TOKENS)
+GOOD_MODE = f"{REREAD_HEADING}\n\nIt says: {'; '.join(REREAD_RULES)}. Names: {REREAD_NAMES}.\n\n"
+GOOD_RETURN = f"{REREAD_RETURN} {REREAD_NAMES}.\n\n"
+GOOD_REVIEWER = (f"{CHECKLIST_HEADING}\n\n- Suppressions.\n\n{GOOD_MODE}{REPORT_HEADING}\n\n{REPORT_OPENING}`high`).\n\n"
+                 f"{GOOD_RETURN}Your final message is data.\n")
+GOOD_REVIEWERS = {rel: GOOD_REVIEWER for rel in REVIEWER_RELS}
+
+
+def reviewers_with(part, new):
+    """The good reviewer files with part replaced by new in every one of them."""
+    assert part in GOOD_REVIEWER, part
+    return {rel: GOOD_REVIEWER.replace(part, new) for rel in REVIEWER_RELS}
+
+
+def in_each(words):
+    return [f"{rel}: {words}" for rel in REVIEWER_RELS]
+
+
+FIRST_REVIEWER, LAST_REVIEWER = REVIEWER_RELS[0], REVIEWER_RELS[-1]
+BAD_REVIEWERS = {  # case -> (texts, the words of each problem expected)
+    "the files as they were before the mode": (
+        {rel: GOOD_REVIEWER.replace(GOOD_MODE, "").replace(GOOD_RETURN, "") for rel in REVIEWER_RELS},
+        in_each(f"no `{REREAD_HEADING}` section") + in_each(f"`{REPORT_HEADING}` has no paragraph")),
+    "one file without the section": (
+        text_case(GOOD_REVIEWERS, LAST_REVIEWER, GOOD_MODE, ""), f"{LAST_REVIEWER}: no `{REREAD_HEADING}` section"),
+    "the section worded otherwise in the first file": (
+        text_case(GOOD_REVIEWERS, FIRST_REVIEWER, "It says:", "It also says:"), f"{FIRST_REVIEWER}: `{REREAD_HEADING}` differs"),
+    "the paragraph worded otherwise in one file": (
+        text_case(GOOD_REVIEWERS, LAST_REVIEWER, REREAD_RETURN, f"{REREAD_RETURN} only"),
+        f"{LAST_REVIEWER}: the re-read paragraph differs"),
+    "the section after the report": (
+        {rel: GOOD_REVIEWER.replace(GOOD_MODE, "") + f"\n{GOOD_MODE}" for rel in REVIEWER_RELS},
+        in_each(f"`{REREAD_HEADING}` is not between")),
+    "a report that opens with another return": (
+        reviewers_with(REPORT_OPENING, "Return a verdict ("),
+        in_each(f"`{REPORT_HEADING}` does not open with the default findings sentence")),
+    **{f"a section without `{token}`": (
+        reviewers_with(GOOD_MODE, GOOD_MODE.replace(f"`{token}`", "x")),
+        # a rule that holds the token is broken with it
+        in_each(f"`{REREAD_HEADING}` does not name `{token}`")
+        + [problem for rule in REREAD_RULES if f"`{token}`" in rule for problem in in_each(f"`{REREAD_HEADING}` does not say {rule!r}")])
+       for token in REREAD_TOKENS},
+    **{f"a paragraph without `{token}`": (
+        reviewers_with(GOOD_RETURN, GOOD_RETURN.replace(f"`{token}`", "x")), in_each(f"the re-read paragraph does not name `{token}`"))
+       for token in REREAD_TOKENS},
+    **{f"a section without {rule!r}": (reviewers_with(rule, "x"), in_each(f"`{REREAD_HEADING}` does not say {rule!r}"))
+       for rule in REREAD_RULES},
+}
+errors_before_reread = len(errors)
+if reread_problems(GOOD_REVIEWERS):
+    fail(f"re-read mode check rejects valid files: {reread_problems(GOOD_REVIEWERS)}")
+for case, (texts, expected) in BAD_REVIEWERS.items():
+    expect_problems("re-read mode check", case, reread_problems(texts), expected)
+# The same edit made in all five real files at once: they stay identical and name every token, so only a
+# rule of the mode can reject it. Each one changes what the workflow does with the answer.
+REREAD_MEANINGS = {  # case -> (the words in the real files, what replaces them)
+    "the two verdicts swapped": ("`approve` when nothing of your own is open, `changes` otherwise",
+                                 "`changes` when nothing of your own is open, `approve` otherwise"),
+    "no word on what counts as no verdict": (
+        " `changes` with nothing open, or an `id` left without an outcome, counts as no verdict, and the run stops on it.", ""),
+    "a `not_fixed` that owes the owner no reason": (
+        "`not_fixed` otherwise, with the reason the owner must read", "`not_fixed` otherwise, whatever the reason"),
+    "a second look that does not read the reports against the code": ("Read each report against the code", "Trust each report"),
+    "`fixed` and `withdrawn` swapped": (
+        "`fixed` when the failure scenario is no longer reachable and the fix is complete and not a shortcut; `withdrawn` only when",
+        "`withdrawn` when the failure scenario is no longer reachable and the fix is complete and not a shortcut; `fixed` only when"),
+    "a second look that forgets the findings of the cold read": (
+        "every finding you raised, in either read", "every finding you add"),
+    "a close that forgets the findings not fixed": ("each `not_fixed` and each new finding", "each new finding"),
+}
+for case, (old, new) in REREAD_MEANINGS.items():
+    texts = {rel: (PLUGIN / rel).read_text() for rel in REVIEWER_RELS}
+    if any(old not in text for text in texts.values()):
+        fail(f"re-read mode check on {case}: the reviewer files no longer say {old!r}; update this case")
+    elif not reread_problems({rel: text.replace(old, new) for rel, text in texts.items()}):
+        fail(f"re-read mode check accepts {case} in all {len(REVIEWER_RELS)} reviewer files")
+for problem in reread_problems({rel: (PLUGIN / rel).read_text() for rel in REVIEWER_RELS}):
+    fail(problem)
+if len(errors) == errors_before_reread:
+    ok(f"the {len(REVIEWER_RELS)} reviewer files share one re-read mode that names the fields the workflow reads, and return "
+       f"findings by default ({len(BAD_REVIEWERS) + len(REREAD_MEANINGS)} bad variants rejected)")
+
+
+# The lead reads the summary of a launch by the names docs/reference/exec.md lists. They are written out
+# here, as the re-read names are, and both the script and the document are held to them. The list in the
+# document is the plain one in parentheses after `summary` in the return contract.
+EXEC_REL = "docs/reference/exec.md"
+SUMMARY_SCRIPT = "dev-team.js"
+SUMMARY_KEYS = ["components", "files_changed", "challenges", "escalations", "findings_confirmed", "findings_withdrawn",
+                "unresolved", "review_clean", "review_verdict", "contract_tests", "probes", "tests_added", "docs_files",
+                "docs_audited", "qa_green", "agents_used"]
+SUMMARY_LIST = re.compile(r"^Return contract of every `dev-team` launch:(?:(?!\n\n).)*?`summary` \(([^()]*)\)", re.M | re.S)
+SUMMARY_OBJECT = re.compile(r"^const summaryOf = \(\) => \(\{\n(.*?)^\}\)$", re.M | re.S)
+
+
+def summary_key_problems(script, document):
+    """The missing, extra and repeated keys of the summary the script returns and of the list exec.md gives."""
+    returned, listed = SUMMARY_OBJECT.search(script), SUMMARY_LIST.search(document)
+    found = {
+        SUMMARY_SCRIPT: None if returned is None else re.findall(r"^  (\w+)[:,]", returned[1], re.M),
+        EXEC_REL: None if listed is None else [name.strip().strip("`") for name in listed[1].split(",")],
+    }
+    problems = []
+    for where, keys in found.items():
+        if keys is None:
+            problems.append(f"{where}: no list of the `summary` keys found")
+            continue
+        for what, names in (("misses", [key for key in SUMMARY_KEYS if key not in keys]),
+                            ("has the extra", [key for key in keys if key not in SUMMARY_KEYS]),
+                            ("repeats", sorted({key for key in keys if keys.count(key) > 1}))):
+            if names:
+                problems.append(f"{where}: the `summary` list {what} {', '.join(names)}")
+    return problems
+
+
+GOOD_SUMMARY_SCRIPT = ("const summaryOf = () => ({\n  components,\n"
+                       + "".join(f"  {key}: count({{ n: 1 }}),\n" for key in SUMMARY_KEYS[1:]) + "})\n")
+GOOD_SUMMARY_DOC = ("Return contract of every `dev-team` launch: `status` (`stage-done`),\n"
+                    f"`summary` ({', '.join(SUMMARY_KEYS[:6])},\n{', '.join(SUMMARY_KEYS[6:])}), `agents`.\n")
+BAD_SUMMARIES = {  # case -> (the script, the document, the words of each problem expected)
+    **{f"a document without {key}": (
+        GOOD_SUMMARY_SCRIPT, re.sub(rf"\b{key}\b", "renamed_key", GOOD_SUMMARY_DOC),
+        [f"{EXEC_REL}: the `summary` list misses {key}", f"{EXEC_REL}: the `summary` list has the extra renamed_key"])
+       for key in SUMMARY_KEYS},
+    "the document as it was before the review loop changed": (
+        GOOD_SUMMARY_SCRIPT,
+        "Return contract of every `dev-team` launch: `summary` (components,\nfiles_changed, challenges, escalations, findings_raw, "
+        "findings_confirmed,\nfindings_fixed, probes, tests_added, docs_files, docs_audited, qa_green, agents_used), `agents`.\n",
+        [f"{EXEC_REL}: the `summary` list misses findings_withdrawn, unresolved, review_clean, review_verdict, contract_tests",
+         f"{EXEC_REL}: the `summary` list has the extra findings_raw, findings_fixed"]),
+    "a document that repeats a key": (
+        GOOD_SUMMARY_SCRIPT, GOOD_SUMMARY_DOC.replace("agents_used", "agents_used, probes"), f"{EXEC_REL}: the `summary` list repeats probes"),
+    "a document without the list": (
+        GOOD_SUMMARY_SCRIPT, GOOD_SUMMARY_DOC.replace("`summary` (", "`state` ("), f"{EXEC_REL}: no list"),
+    "a script with one more key": (
+        GOOD_SUMMARY_SCRIPT.replace("  probes:", "  findings_raw: 0,\n  probes:"), GOOD_SUMMARY_DOC,
+        f"{SUMMARY_SCRIPT}: the `summary` list has the extra findings_raw"),
+    "a script without a key": (
+        GOOD_SUMMARY_SCRIPT.replace("  components,\n", ""), GOOD_SUMMARY_DOC, f"{SUMMARY_SCRIPT}: the `summary` list misses components"),
+    "a script without the object": ("const other = 1\n", GOOD_SUMMARY_DOC, f"{SUMMARY_SCRIPT}: no list"),
+}
+errors_before_summary = len(errors)
+if summary_key_problems(GOOD_SUMMARY_SCRIPT, GOOD_SUMMARY_DOC):
+    fail(f"summary keys check rejects valid files: {summary_key_problems(GOOD_SUMMARY_SCRIPT, GOOD_SUMMARY_DOC)}")
+for case, (script, document, expected) in BAD_SUMMARIES.items():
+    expect_problems("summary keys check", case, summary_key_problems(script, document), expected)
+for problem in summary_key_problems((PLUGIN / "workflows" / SUMMARY_SCRIPT).read_text(), (ROOT / EXEC_REL).read_text()):
+    fail(problem)
+if len(errors) == errors_before_summary:
+    ok(f"{SUMMARY_SCRIPT} returns the {len(SUMMARY_KEYS)} `summary` keys and {EXEC_REL} lists them ({len(BAD_SUMMARIES)} bad variants rejected)")
 
 
 # A frozen contract test that changed has two cases, and the lead must not take one for the other: sums

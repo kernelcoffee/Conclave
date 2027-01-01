@@ -17,7 +17,10 @@
 //            briefs in state.
 //   build    contract tests (exec.contract), one dev per component, scope and freeze
 //            verified, cross-check of contract pairs, challenger rounds.
-//   review   lenses, refuters, fixes with re-check, mutation probes
+//   review   round 1: each lens reads the diff cold, then takes a second look with the dev
+//            reports; refuters judge the findings. Every round: fixes, then the lens that
+//            raised a finding closes it, and a verdict (converged or open) ends the round.
+//            A lens that states no verdict stops the stage. Then the mutation probes
 //            (profile.gates.mutation_probes). A relaunch starts from state.unresolved:
 //            the findings left open are judged again in round 1 with the new ones.
 //   finish   black-box tests, docs with audit, QA with one repair round; accepted or
@@ -31,10 +34,13 @@
 // with the same state. Only when decision_request.context carries decisions or
 // needs_decision does it set exec.decisions to the user's answers and exec.proceed = true;
 // any other stop is relaunched without exec.proceed. The lead may refresh
-// state.analysis and state.briefs between stages from the plan document. After the user's own
-// correction of a frozen test, the lead may also replace state.contract.checksums. The value
-// is the complete output of `freeze.sh freeze` on state.contract.files, one line per file: a
-// file without a line is not checked, and an empty value turns every frozen check off.
+// state.analysis and state.briefs between stages from the plan document. Before a launch that
+// runs the review, when the state holds a spec, it also refreshes state.spec.goals and
+// state.spec.acceptance from the document: the reviewers and the refuters judge the change
+// against them. After the user's own correction of a frozen test, the lead may also replace
+// state.contract.checksums. The value is the complete output of `freeze.sh freeze` on
+// state.contract.files, one line per file: a file without a line is not checked, and an empty
+// value turns every frozen check off.
 // The frozen checks of a relaunch use the sums the state carries. They run after Build, after
 // Challenge, after each review fix round, after the fixes of bugs the test engineer proved,
 // and in QA. A launch that reaches none of them does not check the tests. One step replaces
@@ -62,11 +68,14 @@
 // declared file under a component's paths or tests, or under the docs or devops paths once those
 // roles ran, is not listed, so the run does not stop for it.
 //
-// state.history also keeps what the refuters turned down, one entry per review round
-// (`review r1`, key `refuted`): place, severity, lens, and the texts and reasons cut to
-// KEPT_TEXT characters. When a state is too large for a launch, the lead may hold back any
-// entry of state.history except `amendments-answered`, which carries the user's answers: the
-// script only counts the others, for `summary`.
+// state.history also keeps what was turned down in a review round, in one entry per round
+// (`review r1`): key `refuted` for the refuters, key `withdrawn` for the lens that raised the
+// finding and took it back after the owner's answer. Each record has place, severity, lens, and
+// the texts and reasons cut to KEPT_TEXT characters. Each review round that ends adds its
+// verdict (`verdict r1`); the latest one is also in state.reviewVerdict. When a state is too
+// large for a launch, the lead may hold back any entry of state.history except
+// `amendments-answered`, which carries the user's answers: the script only counts the others,
+// for `summary`.
 
 export const meta = {
   name: 'dev-team',
@@ -82,8 +91,8 @@ export const meta = {
     { title: 'Build', detail: 'one dev per component, in parallel; scope and freeze verified' },
     { title: 'Cross-check', detail: 'contract pairs verify each other' },
     { title: 'Challenge', detail: 'same-stack challenger vs dev, up to N rounds' },
-    { title: 'Review', detail: 'lenses chosen by the lead' },
-    { title: 'Verify', detail: 'refuters per finding; re-check after the last fix' },
+    { title: 'Review', detail: 'lenses chosen by the lead: a cold read each, then a second look with the dev reports' },
+    { title: 'Verify', detail: 'refuters per new finding; after each fix the finder closes its findings, and a refuter re-checks those with no finder' },
     { title: 'Fix', detail: 'owning role fixes confirmed findings; scope and freeze verified' },
     { title: 'Probes', detail: 'mutation probes per test; QA repairs weak tests' },
     { title: 'Tests', detail: 'black-box test engineer from the failure matrix' },
@@ -216,6 +225,16 @@ const CHALLENGE = {
 const FINDINGS = { type: 'object', properties: { findings: { type: 'array', items: finding } }, required: ['findings'] }
 const VERDICT = { type: 'object', properties: { refuted: { type: 'boolean' }, reason: { type: 'string' } }, required: ['refuted', 'reason'] }
 const RECHECK = { type: 'object', properties: { fixed: { type: 'boolean' }, reason: { type: 'string' } }, required: ['fixed', 'reason'] }
+// A reviewer's answer after its cold read: the second look (no `closed`) and the closing call.
+const REREAD = {
+  type: 'object',
+  properties: {
+    verdict: { type: 'string', enum: ['approve', 'changes'] },
+    findings: { type: 'array', items: finding },
+    closed: { type: 'array', items: { type: 'object', properties: { id: { type: 'string' }, outcome: { type: 'string', enum: ['fixed', 'not_fixed', 'withdrawn'] }, reason: { type: 'string' } }, required: ['id', 'outcome', 'reason'] } },
+  },
+  required: ['verdict', 'findings'],
+}
 const contractTest = { type: 'object', properties: { file: { type: 'string' }, name: { type: 'string' }, criterion: { type: 'string' }, behaviour: { type: 'string', enum: ['success', 'failure', 'boundary'] }, expected_failure: { type: 'string' } }, required: ['file', 'name', 'criterion', 'behaviour', 'expected_failure'] }
 const TESTS = {
   type: 'object',
@@ -482,6 +501,7 @@ const history = [...(prev.history || [])]
 let contract = prev.contract || { tests: [], files: [], checksums: '' }
 const escalated = [...(prev.escalated || [])]
 let reviewClean = Boolean(prev.reviewClean)
+let reviewVerdict = prev.reviewVerdict || null
 let lastConfirmed = [...(prev.unresolved || [])]
 let probes = prev.probes || null
 let docsTouched = Boolean(prev.docsTouched)
@@ -492,7 +512,7 @@ let qa = prev.qa || null
 const agentsTotal = () => ({ n: agentsBefore + agentCount.n, byModel: agentCount.byModel, this_stage: agentCount.n })
 const snapshot = () => ({
   profile, components, plan, spec, analysis, design: duelResult, design_study: designStudy, briefs, reports, history, contract, escalated,
-  reviewClean, unresolved: lastConfirmed, probes, docsTouched, devopsTouched, tests, docs, qa,
+  reviewClean, reviewVerdict, unresolved: lastConfirmed, probes, docsTouched, devopsTouched, tests, docs, qa,
   agents: agentsTotal(),
 })
 const summaryOf = () => ({
@@ -501,8 +521,10 @@ const summaryOf = () => ({
   challenges: history.filter((h) => h.phase === 'challenge').flatMap((h) => h.escalations || []).length,
   escalations: escalated.length,
   findings_confirmed: history.filter((h) => h.phase.startsWith('fix')).flatMap((h) => h.findings || []).length,
+  findings_withdrawn: history.filter((h) => /^review r\d+$/.test(h.phase)).flatMap((h) => h.withdrawn || []).length,
   unresolved: lastConfirmed.length,
   review_clean: reviewClean,
+  review_verdict: reviewVerdict,
   contract_tests: contract.tests.length,
   probes: probes ? probes.verdict : null,
   tests_added: tests ? (tests.tests_added || []).length : 0,
@@ -539,6 +561,10 @@ const context = (names) => {
     `Contract(s):\n${contractsText()}\n\nExpected failures:\n${failuresText()}${frozenText()}`
 }
 const analysisText = () => (analysis ? `Analysis (the reading of the code this task rests on; work from it):\n${analysisBody(analysis)}\n\n` : '')
+// What the user approved, for the reviewers and the refuters. Empty without a spec (T2).
+const specText = () => (spec && (present(spec.goals) || present(spec.acceptance))
+  ? `Functional spec (approved by the user; judge the change against it):\nGoals:\n${asText(spec.goals)}\n\nAcceptance criteria:\n${asText(spec.acceptance)}\n\n`
+  : '')
 // The scope every check allows: the components' paths and tests, the extra paths of the
 // roles that ran, the files the lead changed itself (exec.lead_files) and the changed files of
 // the project's constitution the user answered for. The last two kinds are given in git's
@@ -653,7 +679,15 @@ const constitutionFileIn = (text) => {
 }
 // exec.proceed only follows a stop whose decisions the user answered, so it closes the findings
 // on these files that the last launch left open. history carries the answers to later launches.
-const closedNow = exec.proceed ? lastConfirmed.filter((f) => constitutionFile(f.file)) : []
+// The stage asks about them only once the review has converged. A review that stopped open asked
+// nothing about them: they stay open, whatever exec.proceed says, and the review runs again.
+// A state from before 0.6.0 holds no verdict, but its open findings tell the two stops apart: the
+// stop that asks leaves only findings on these files, and the exhausted-rounds stop always leaves
+// another one beside them.
+const asked = reviewVerdict ? reviewVerdict.verdict === 'converged' : lastConfirmed.every((f) => constitutionFile(f.file))
+const waitingForUser = exec.proceed ? lastConfirmed.filter((f) => constitutionFile(f.file)) : []
+if (waitingForUser.length && !asked) log(`exec.proceed closes nothing: the last review ended open, so the user was not asked about ${waitingForUser.length} finding(s) on the project's constitution`)
+const closedNow = asked ? waitingForUser : []
 lastConfirmed = lastConfirmed.filter((f) => !closedNow.includes(f))
 if (closedNow.length) {
   history.push({ phase: 'amendments-answered', findings: closedNow })
@@ -754,16 +788,19 @@ const askAmendments = (phaseName) => {
     unresolved_findings: held,
   })
 }
+// Sends each item to the owner of its file and returns what each owner called answered, by owner
+// (`dev:<component>`, `docs-writer`, `devops`); null for an owner that returned nothing.
 const routeFixes = async (items, what, phaseName, labelPrefix) => {
   const byOwner = {}
   for (const f of fixable(items, (x) => ({ lens: labelPrefix, ...x }))) (byOwner[ownerOf(f.file)] ||= []).push(f)
-  await parallel(Object.entries(byOwner).map(([owner, list]) => () => {
+  const answers = await parallel(Object.entries(byOwner).map(([owner, list]) => () => {
     if (owner === 'docs-writer') { docsTouched = true; return run('docs-writer', `${context(components)}\n\nDocs you own: ${show(profile.docs || {})}.\n\n${what}; fix them in the docs.\n\n${show(list)}`, { phase: phaseName, schema: DOCS, label: `${labelPrefix}:docs` }) }
     if (owner === 'devops') { devopsTouched = true; return run('devops', `${context(components)}\n\nDevops block: ${show(profile.devops || {})}.\n\n${what}; fix them.\n\n${show(list)}`, { phase: phaseName, schema: DEV, label: `${labelPrefix}:devops` }) }
     const c = owner.slice(4)
     if (!byName[c]) return null
     return devFix(c, fixPrompt(c, list, what), `${labelPrefix}:${c}`, phaseName)
   }))
+  return Object.fromEntries(Object.keys(byOwner).map((owner, i) => [owner, answers[i] || null]))
 }
 const extraAllowed = () => [...(docsTouched ? ((profile.docs || {}).paths || []) : []), ...(devopsTouched ? ((profile.devops || {}).paths || []) : [])]
 // Scope and frozen check after writes; out-of-scope files go back to their owner once.
@@ -1059,45 +1096,128 @@ if (runs('build')) {
 // Stage: review
 // =============================================================================
 if (runs('review')) {
-  const reviewPrompt = (extra) =>
-    `${context(components)}\n\n${allReports()}\n\n${extra || ''}Review the uncommitted working-tree changes: run \`git diff ${base}\` and \`git status\`, and read any untracked files the reports list.`
+  // The reviewers of this launch. `key` names one as the finder of a finding, `piece` names it in
+  // labels, `stack` tells a stack lens which pack to load. A specialist has no role file, so the
+  // prompts below state each mode in full.
+  const reviewers = [
+    ...lensRoles.map((l) => {
+      const key = l.stack || l.role.replace('reviewer-', '')
+      return {
+        key, piece: l.stack ? `stack:${l.stack}` : key, coldEnd: '',
+        stack: l.stack ? `Your lens is the ${l.stack} stack: load conclave:stack-${l.stack} with the Skill tool first and apply its review checklist. ` : '',
+        call: (prompt, opts) => run(l.role, prompt, opts),
+      }
+    }),
+    ...adhocReviewers.map((spec) => ({
+      key: spec.name, piece: spec.name, stack: '',
+      coldEnd: '\n\nReport findings only with a concrete failure scenario; an empty list is valid.',
+      call: (prompt, opts) => runAdhoc(spec, prompt, opts),
+    })),
+  ]
+  const finderOf = (f) => reviewers.find((r) => r.key === f.finder)
+
+  const reviewContext = (r) => `${context(components)}\n\n${specText()}${r.stack}`
+  const findingFields = '`file`, `line`, `severity` (`high`, `medium` or `low`), `summary`, `failure_scenario` and, when you have one, `suggested_fix`'
+  const coldPrompt = (r) =>
+    `${reviewContext(r)}Review the uncommitted working-tree changes: run \`git diff ${base}\` and \`git status\`, and read the untracked files git status lists, every file of an untracked directory included.${r.coldEnd}`
+  const secondPrompt = (r, cold) =>
+    `${reviewContext(r)}SECOND LOOK (re-read mode). Your first read of the uncommitted working-tree changes was made without the dev reports. It gave these findings, which are kept as they are:\n${show(cold)}\n\n${allReports()}\n\n` +
+    `Now read the reports against the code (\`git diff ${base}\`, \`git status\`). A report is a claim, never evidence. Add a finding only for what a report reveals and the code confirms: a requirement dropped, a deviation that breaks something, a listed change the diff does not hold. ` +
+    `Nothing above can be withdrawn or changed by this answer; do not repeat it. Do not edit files.\n\n` +
+    `Return \`findings\`: only the ones you add, each with ${findingFields}; an empty list is valid. ` +
+    `Return \`verdict\`: \`approve\` when nothing you found, above or now, needs a change; \`changes\` otherwise.`
+  const closePrompt = (r, handed, answers) => {
+    const owned = handed.map((f) => ({ ...f, owner: ownerOf(f.file) }))
+    const owners = uniq(owned.map((f) => f.owner))
+    return `${reviewContext(r)}CLOSE YOUR FINDINGS (re-read mode). You raised these findings on the uncommitted working-tree changes, a refuter confirmed them, and their owners have answered:\n${show(owned)}\n\n` +
+      `Owners' answers to this fix round:\n${show(Object.fromEntries(owners.map((o) => [o, answers[o] || null])))}\n\n` +
+      `Read the code at each location now (\`git diff ${base}\`); an answer is a claim, and null means the owner returned nothing. This is not a new review of the whole change. Do not edit files.\n\n` +
+      `Return \`closed\`: exactly one entry per finding above, with its \`id\`, an \`outcome\` and a \`reason\`:\n` +
+      `- \`fixed\`: the failure scenario is no longer reachable, those under also_reported included, and the fix is complete and not a shortcut (no suppression, no weakened test, no swallowed error).\n` +
+      `- \`not_fixed\`: anything less, or a rebuttal the code does not bear out. The owner reads your reason: say what is still missing.\n` +
+      `- \`withdrawn\`: only when the owner rebutted the finding and the code shows the rebuttal is right for every scenario, those under also_reported included. Say what convinced you.\n` +
+      `A finding with also_reported holds several scenarios and your one outcome settles them all. When one of them still stands, answer \`not_fixed\` and name it, even if the owner is right about the others. When the owner is right about some and the fix removed the rest, answer \`fixed\`.\n` +
+      `Return \`findings\`: only defects the fix created, each with ${findingFields}; an empty list is valid. ` +
+      `Return \`verdict\`: \`approve\` when every finding above is fixed or withdrawn and you add none; \`changes\` otherwise.`
+  }
   const refutePrompt = (f) =>
-    `A reviewer (${f.lens} lens) reported this finding on the uncommitted working-tree changes:\n${show(f)}\n\n${context(components)}\n\n` +
+    `A reviewer (${f.lens} lens) reported this finding on the uncommitted working-tree changes:\n${show(f)}\n\n${context(components)}\n\n${specText()}` +
     `Try to refute it. Read the code at that location and the callers. The finding stands only if the failure scenario is reachable in practice through this change. ` +
     `Set refuted=true if it cannot happen, is already handled, or is outside what the task changed. Default to refuted=true if unsure. Do not edit files.`
+  const recheckPrompt = (f) =>
+    `This finding was confirmed by review and the owning role reports it fixed:\n${show(f)}\n\nCurrent reports:\n${allReports()}\n\n${context(components)}\n\n` +
+    `Read the code at that location now (git diff ${base}). Set fixed=true only if the failure scenario is no longer reachable and the fix is complete and not a shortcut (no suppression, no weakened test, no swallowed error). Do not edit files.`
 
   // A relaunch continues from the findings left open: they are judged again in round 1,
-  // without the verdict and recheck of the launch that left them open.
-  const VERDICT_KEYS = new Set(['refuted', 'verdict_reason', 'fixed', 'recheck_reason'])
-  const reopen = (f) => Object.fromEntries(Object.entries(f).filter(([k]) => !VERDICT_KEYS.has(k)))
+  // without the verdict, the id and the outcome of the launch that left them open. They keep
+  // their finder, which closes them.
+  const without = (f, keys) => Object.fromEntries(Object.entries(f).filter(([k]) => !keys.has(k)))
+  const CLOSE_KEYS = new Set(['outcome', 'close_reason'])
+  const VERDICT_KEYS = new Set(['refuted', 'verdict_reason', 'fixed', 'recheck_reason', 'id', ...CLOSE_KEYS])
+  const reopen = (f) => without(f, VERDICT_KEYS)
   const reopened = lastConfirmed.map(reopen)
   if (reopened.length) log(`review: ${reopened.length} finding(s) left open by the last launch are judged again`)
   // When the last launch left open only findings the user has now answered, the code already
-  // came out clean, and another round would raise the same text again.
+  // came out clean, and another round would raise the same text again. closedNow is empty after
+  // a review that ended open, so a lens that gave no verdict is always asked again.
   reviewClean = !runs('build') && closedNow.length > 0 && !reopened.length && !escalated.length
+  if (!reviewClean) reviewVerdict = null
   lastConfirmed = []
   // A measured change to a file of the project's constitution is not judged: it stays in
   // `escalated` for the user.
   const waiting = [...escalated.map(reopen), ...reopened]
-  const refutedRecord = (f) => ({ file: f.file, line: f.line, severity: f.severity, lens: f.lens, summary: cut(summariesOf(f).join('; ')), verdict_reason: cut(f.verdict_reason) })
-  let carried = waiting.filter((f) => !f.out_of_scope)
+  const carried = waiting.filter((f) => !f.out_of_scope)
   escalated.splice(0, escalated.length, ...waiting.filter((f) => f.out_of_scope))
-  for (let round = 1; round <= maxRounds && !reviewClean; round++) {
-    phase('Review')
-    const raw = (await parallel([
-      ...lensRoles.map((l) => () =>
-        run(l.role, reviewPrompt(l.stack ? `Your lens is the ${l.stack} stack: load conclave:stack-${l.stack} with the Skill tool first and apply its review checklist. ` : ''), { phase: 'Review', schema: FINDINGS, label: `review:${l.stack ? `stack:${l.stack}` : l.role.replace('reviewer-', '')} r${round}` })
-          .then((res) => (res ? res.findings.map((f) => ({ ...f, lens: l.stack || l.role.replace('reviewer-', '') })) : []))),
-      ...adhocReviewers.map((spec) => () =>
-        runAdhoc(spec, `${reviewPrompt()}\n\nReport findings only with a concrete failure scenario; an empty list is valid.`, { phase: 'Review', schema: FINDINGS, label: `review:${spec.name} r${round}` })
-          .then((res) => (res ? res.findings.map((f) => ({ ...f, lens: spec.name })) : []))),
-    ])).filter(Boolean).flat()
-    const fresh = mergeFindings([...carried, ...raw])
-    carried = []
-    log(`review round ${round}: ${raw.length} finding(s), ${fresh.length} after merging with the carried findings`)
-    if (!fresh.length) { reviewClean = true; lastConfirmed = []; break }
 
-    phase('Verify')
+  // ---- The review exchange ---------------------------------------------------
+  // Keys a finding gains on its way: `finder` (the reviewer that wrote it; the leading copy's in a
+  // merged finding), `id` (F1, F2, ... once it is confirmed and an agent may fix it), then from
+  // the finder's closing call `outcome` and `close_reason`. A finding with no finder in this
+  // launch is re-checked by a refuter instead, which sets `fixed` and `recheck_reason`.
+  // No verdict: a reviewer that returns nothing, leaves a finding it was handed without an
+  // outcome, or asks for changes and lists none has stated no verdict. The stage then stops and
+  // names it, before any further refuter or fix; its silence is never read as an empty list.
+  const stated = (answer) => Boolean(answer) && ['approve', 'changes'].includes(answer.verdict) && Array.isArray(answer.findings)
+  const listed = (answer) => (answer && Array.isArray(answer.findings) ? answer.findings : [])
+  const stamp = (r, findings) => findings.map((f) => ({ ...reopen(f), lens: r.key, finder: r.key }))
+
+  const startRound = (round) => ({
+    round, entry: null, lenses: {},
+    counts: { raised_cold: 0, raised_with_reports: 0, raised_at_close: 0, refuted: 0, confirmed: 0, fixed: 0, withdrawn: 0, open: 0, held: 0 },
+  })
+  // Two reviewers may share a key (a specialist named like a lens): a missing verdict then stays.
+  const keepVerdict = (current, r, verdict) => { if (current.lenses[r.key] !== null) current.lenses[r.key] = verdict }
+  const turnedDown = (f) => ({ file: f.file, line: f.line, severity: f.severity, lens: f.lens, summary: cut(summariesOf(f).join('; ')) })
+  // Adds records to the one `review r<n>` entry of the round, as a new object in its place.
+  const recordTurnedDown = (current, key, records) => {
+    if (!records.length) return
+    const before = current.entry || { phase: `review r${current.round}` }
+    const after = { ...before, [key]: [...(before[key] || []), ...records] }
+    if (current.entry) history[history.indexOf(current.entry)] = after
+    else history.push(after)
+    current.entry = after
+  }
+  const endRound = ({ round, lenses: verdicts, counts }, open) => {
+    const converged = !open.length && Object.values(verdicts).every((v) => v !== null)
+    reviewVerdict = {
+      round, verdict: converged ? 'converged' : 'open', lenses: verdicts,
+      counts: { ...counts, open: open.length, held: escalated.length },
+      open: open.map((f) => ({ id: f.id, file: f.file, line: f.line, severity: f.severity, lens: f.lens, summary: f.summary })),
+    }
+    history.push({ phase: `verdict r${round}`, ...reviewVerdict })
+    reviewClean = converged
+    lastConfirmed = open
+    log(`review round ${round}: ${reviewVerdict.verdict}, ${open.length} finding(s) open`)
+  }
+  const stopWithoutVerdict = (current, silent, open) => {
+    endRound(current, open)
+    lastConfirmed = [...open, ...mergeFindings(escalated.splice(0))]
+    return stop('Review', `The review has no verdict from ${silent.map((s) => `${s.lens} (${s.reason})`).join(', ')}. Decide: run the review again, a narrower task, or making that change by hand without Conclave.`, { no_verdict: silent, unresolved_findings: lastConfirmed })
+  }
+
+  // Refuters judge each finding. Returns the confirmed ones an agent may fix, each with an id.
+  let lastId = 0
+  const judge = async (current, fresh) => {
     const judged = (await parallel(fresh.map((f) => async () => {
       const votes = f.severity === 'high' ? votesHigh : 1
       const verdicts = (await parallel(Array.from({ length: votes }, (_, i) => () =>
@@ -1107,28 +1227,127 @@ if (runs('review')) {
       return { ...f, refuted, verdict_reason: verdicts.map((v) => v.reason).join(' | ') || 'refuter failed' }
     }))).filter(Boolean)
     const confirmed = judged.filter((f) => !f.refuted)
-    if (confirmed.length < judged.length) history.push({ phase: `review r${round}`, refuted: judged.filter((f) => f.refuted).map(refutedRecord) })
-    log(`review round ${round}: ${confirmed.length}/${fresh.length} finding(s) survived refutation`)
-    lastConfirmed = fixable(confirmed)
-    if (!lastConfirmed.length) { reviewClean = true; break }
+    const refuted = judged.filter((f) => f.refuted)
+    current.counts.confirmed += confirmed.length
+    current.counts.refuted += refuted.length
+    recordTurnedDown(current, 'refuted', refuted.map((f) => ({ ...turnedDown(f), verdict_reason: cut(f.verdict_reason) })))
+    log(`review round ${current.round}: ${confirmed.length}/${fresh.length} finding(s) survived refutation`)
+    return fixable(confirmed).map((f) => ({ ...f, id: `F${++lastId}` }))
+  }
 
-    phase('Fix')
-    await routeFixes(lastConfirmed, 'Independent review confirmed these findings', 'Fix', `fix r${round}`)
-    history.push({ phase: `fix r${round}`, reports: { ...reports }, findings: lastConfirmed })
-    { const s = await guardTree('Fix', `verify:fix r${round}`); if (s) return s }
-    if (round === maxRounds) {
-      // No full review round left: re-check each fixed finding with one refuter instead.
-      phase('Verify')
-      const rechecked = (await parallel(lastConfirmed.map((f) => () =>
-        run('refuter',
-          `This finding was confirmed by review and the owning role reports it fixed:\n${show(f)}\n\nCurrent reports:\n${allReports()}\n\n${context(components)}\n\n` +
-          `Read the code at that location now (git diff ${base}). Set fixed=true only if the failure scenario is no longer reachable and the fix is complete and not a shortcut (no suppression, no weakened test, no swallowed error). Do not edit files.`,
-          { phase: 'Verify', schema: RECHECK, label: `recheck:${(f.file || '').split('/').pop()}` })
-          .then((v) => ({ ...f, fixed: v ? v.fixed : false, recheck_reason: v ? v.reason : 'recheck failed' }))))).filter(Boolean)
-      const unresolved = rechecked.filter((f) => !f.fixed)
-      log(`re-check after the last fix round: ${rechecked.length - unresolved.length}/${rechecked.length} fixed`)
-      if (!unresolved.length) { reviewClean = true; lastConfirmed = [] } else lastConfirmed = unresolved
+  // Round 1: each reviewer's cold read, then its second look. The answers are kept as they come,
+  // so a second look that fails loses none of the cold findings.
+  const readAll = async () => {
+    const reads = reviewers.map((reviewer) => ({ reviewer, cold: null, second: null }))
+    await parallel(reads.map((read) => async () => {
+      const r = read.reviewer
+      const answer = await r.call(coldPrompt(r), { phase: 'Review', schema: FINDINGS, label: `review:${r.piece} r1` })
+      if (!answer || !Array.isArray(answer.findings)) return
+      read.cold = answer.findings
+      read.second = await r.call(secondPrompt(r, read.cold), { phase: 'Review', schema: REREAD, label: `reread:${r.piece} r1` })
+    }))
+    return reads
+  }
+  const missingFromRead = ({ cold, second }) => {
+    if (!cold) return { step: 'cold', reason: 'returned nothing from the cold read' }
+    if (!stated(second)) return { step: 'second-look', reason: 'returned no verdict from the second look' }
+    if (second.verdict === 'changes' && !cold.length && !second.findings.length) return { step: 'second-look', reason: 'asked for changes and listed no finding' }
+    return null
+  }
+
+  // What one closing answer does to the findings handed to that reviewer. Only the first valid
+  // entry per handed id counts. An answer that asks for changes while it settles everything
+  // contradicts itself, so none of it is applied.
+  const readClose = (r, handed, answer) => {
+    const outcomes = new Map()
+    for (const entry of stated(answer) && Array.isArray(answer.closed) ? answer.closed : []) {
+      if (!handed.some((f) => f.id === entry.id) || !['fixed', 'not_fixed', 'withdrawn'].includes(entry.outcome)) log(`close:${r.piece}: an entry with an id or an outcome this call did not offer is ignored`)
+      else if (!outcomes.has(entry.id)) outcomes.set(entry.id, entry)
     }
+    const added = listed(answer)
+    const left = handed.filter((f) => !outcomes.has(f.id)).length
+    let reason = null
+    if (!stated(answer)) reason = 'returned no verdict from the closing call'
+    else if (left) reason = `left ${left} finding(s) without an outcome`
+    else if (answer.verdict === 'changes' && !added.length && ![...outcomes.values()].some((e) => e.outcome === 'not_fixed')) {
+      reason = 'asked for changes and listed no finding'
+      outcomes.clear()
+    }
+    const findings = handed.map((f) => {
+      const entry = outcomes.get(f.id)
+      return entry ? { ...f, outcome: entry.outcome, close_reason: entry.reason || 'no reason given' } : without(f, CLOSE_KEYS)
+    })
+    return { verdict: reason ? null : answer.verdict, reason, added: stamp(r, added), findings }
+  }
+  // After a fix: each finder closes its own findings, and a refuter re-checks each finding with
+  // no finder in this launch. An agent that failed is null here and never counts as settled.
+  const closeAll = async (round, open, answers) => {
+    const closers = reviewers.map((reviewer) => ({ reviewer, handed: open.filter((f) => finderOf(f) === reviewer) })).filter((c) => c.handed.length)
+    const orphans = open.filter((f) => !finderOf(f))
+    const replies = await parallel([
+      ...closers.map(({ reviewer: r, handed }) => () => r.call(closePrompt(r, handed, answers), { phase: 'Verify', schema: REREAD, label: `close:${r.piece} r${round}` })),
+      ...orphans.map((f) => () => run('refuter', recheckPrompt(f), { phase: 'Verify', schema: RECHECK, label: `recheck:${(f.file || '').split('/').pop()}` })),
+    ])
+    return {
+      closed: closers.map(({ reviewer, handed }, i) => ({ reviewer, ...readClose(reviewer, handed, replies[i]) })),
+      rechecked: orphans.map((f, i) => {
+        const v = replies[closers.length + i]
+        return { ...f, fixed: v ? v.fixed : false, recheck_reason: v ? v.reason : 'recheck failed' }
+      }),
+    }
+  }
+
+  let open = []
+  for (let round = 1; round <= maxRounds && !reviewClean; round++) {
+    const current = startRound(round)
+    if (round === 1) {
+      phase('Review')
+      const reads = await readAll()
+      const silent = []
+      for (const read of reads) {
+        const missing = missingFromRead(read)
+        if (missing) silent.push({ lens: read.reviewer.key, ...missing })
+        keepVerdict(current, read.reviewer, missing ? null : read.second.verdict)
+        current.counts.raised_cold += (read.cold || []).length
+        current.counts.raised_with_reports += listed(read.second).length
+      }
+      const raw = reads.flatMap((read) => stamp(read.reviewer, [...(read.cold || []), ...listed(read.second)]))
+      const fresh = mergeFindings([...carried, ...raw])
+      log(`review round 1: ${raw.length} finding(s), ${fresh.length} after merging with the carried findings`)
+      if (silent.length) return stopWithoutVerdict(current, silent, fresh)
+      if (fresh.length) {
+        phase('Verify')
+        open = await judge(current, fresh)
+      }
+    }
+    if (open.length) {
+      lastConfirmed = open
+      phase('Fix')
+      const what = round === 1
+        ? 'Independent review confirmed these findings'
+        : 'These findings are still open after the reviewers read the last fix again (the reason is under close_reason or recheck_reason), or are new ones that fix created'
+      const answers = await routeFixes(open, what, 'Fix', `fix r${round}`)
+      history.push({ phase: `fix r${round}`, reports: { ...reports }, findings: open })
+      { const s = await guardTree('Fix', `verify:fix r${round}`); if (s) return s }
+
+      phase('Verify')
+      const { closed, rechecked } = await closeAll(round, open, answers)
+      for (const c of closed) keepVerdict(current, c.reviewer, c.verdict)
+      const settled = closed.flatMap((c) => c.findings)
+      const withdrawn = settled.filter((f) => f.outcome === 'withdrawn')
+      const added = closed.flatMap((c) => c.added)
+      current.counts.raised_at_close = added.length
+      current.counts.withdrawn = withdrawn.length
+      current.counts.fixed = settled.filter((f) => f.outcome === 'fixed').length + rechecked.filter((f) => f.fixed).length
+      recordTurnedDown(current, 'withdrawn', withdrawn.map((f) => ({ ...turnedDown(f), close_reason: cut(f.close_reason) })))
+      const stillOpen = [...settled.filter((f) => f.outcome !== 'fixed' && f.outcome !== 'withdrawn'), ...rechecked.filter((f) => !f.fixed)]
+      const fresh = mergeFindings(added)
+      log(`review round ${round}: after the fix, ${current.counts.fixed} fixed, ${withdrawn.length} withdrawn, ${stillOpen.length} still open, ${fresh.length} new`)
+      const silent = closed.filter((c) => c.reason).map((c) => ({ lens: c.reviewer.key, step: 'close', reason: c.reason }))
+      if (silent.length) return stopWithoutVerdict(current, silent, [...stillOpen, ...fresh])
+      open = [...stillOpen, ...(fresh.length ? await judge(current, fresh) : [])]
+    }
+    endRound(current, open)
   }
   if (!reviewClean) {
     lastConfirmed = [...lastConfirmed, ...mergeFindings(escalated.splice(0))]

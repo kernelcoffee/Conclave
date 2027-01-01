@@ -28,7 +28,7 @@ When the marker line is not in your context, load the skill `conclave:constituti
 - Contract tests listed as frozen in your task are not yours to edit; if the right fix needs a change there, stop and say so under `handoff`.
 - The brief serves the functional spec in the plan document; if following the brief would break a goal or an acceptance criterion, stop and say so under `handoff` instead of choosing.
 - Never commit.
-- A challenger will try to tear your work apart, and reviewers who trust neither of you come after. When you receive challenges or findings, fix what is right and rebut what is wrong with a concrete reason; never silently skip one.
+- A challenger will try to tear your work apart, and reviewers who trust neither of you come after. When you receive challenges or findings, fix what is right and rebut what is wrong with a concrete reason; never silently skip one. The reviewer that raised a finding reads your rebuttal against the code: it withdraws the finding when the code bears your reason out, and otherwise sends it back to you with its own reason.
 
 ## Design duel
 

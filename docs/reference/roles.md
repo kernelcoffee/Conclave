@@ -14,13 +14,18 @@
 | `reviewer-conventions` | Project rules from the profile and CLAUDE.md, maintainability, scope | sonnet |
 | `reviewer-stack` | Language and framework lens; loads the stack pack named in its task | opus |
 | `ux` | User-facing review of `ui` components; consultant before the build | opus |
-| `refuter` | Tries to refute each finding; only what survives reaches the devs | opus |
+| `refuter` | Tries to refute each finding; only what survives reaches the devs. In `dev-team`, re-checks a fixed finding that no reviewer of the run stands behind | opus |
 | `test-engineer` | Black-box tests from the failure matrix, written before reading the implementation | opus |
 | `qa` | Checks, build, e2e, coverage gate, shortcut audit, flake runs | sonnet |
 | `docs-writer` | Keeps the docs the profile names in step with the change; files them by kind when `docs.diataxis` is `true`; runs `bin/docs-link-check.py` on the files it touched and repairs broken links | sonnet |
 | `devops` | CI, containers, packaging, version bumps, release | opus |
 | `verifier` | Runs gate commands (scope, freeze, checks) and reports exit codes and output verbatim; never fixes | sonnet |
 | `test-auditor` | Audits contract tests fail exactly as declared and are not tautologies; runs mutation probes | opus |
+
+In the `dev-team` review, each reviewer (the four `reviewer-*` roles, `ux` on a `ui` component and
+ad-hoc specialists) reads the change before the dev reports, takes a second look with them, and
+closes its own confirmed findings after a fix. See
+[the review exchange](../explanation/review-findings.md#the-review-exchange).
 
 Override by role or group (`planners`, `workers`, `reviewers`, `mechanical`, `refuter`) in
 the profile's `models` block. No subagent ever commits.

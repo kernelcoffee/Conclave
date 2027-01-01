@@ -48,7 +48,7 @@ Override order: `exec.models[role]` > `exec.models[group]` > `profile.models[rol
 |---|---|---|---|
 | T0 | No behaviour change: typo, comment, wording, config value, question | Lead inline | 0 |
 | T1 | One component, at most 3 files, existing patterns, no new public surface, clear spec | Lead implements, one correctness reviewer, lead fixes | 1 |
-| T2 | One component, new behaviour or more files, tests needed, spec clear | `dev-team`: build, challenge (1 round), review (correctness, security, stack), verify, tests, QA | about 8 to 12 |
+| T2 | One component, new behaviour or more files, tests needed, spec clear | `dev-team`: build, challenge (1 round), review (correctness, security, stack), verify, tests, QA | about 13 to 20 |
 | T3 | Two or more components or a contract, a risky path, an unclear spec, or `--tier 3` | Full pipeline: pm, architect, consult, build in parallel, cross-check, challenge (2 rounds), all lenses, verify (3 votes on high), fix, tests, docs, QA | 20 or more |
 
 A path listed in `tier_overrides.risky_paths` raises any task to at least T2;

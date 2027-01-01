@@ -4,7 +4,7 @@ The functional spec is what is approved; the technical spec serves it. If they c
 
 - **Task:** <the request, verbatim>
 - **Date:** <YYYY-MM-DD>
-- **Tier:** <the triage line: Tier T2 · backend · ~9 agents · opus×7 sonnet×2 · pace step · stages>
+- **Tier:** <the triage line: Tier T2 · backend · ~20 agents · opus×16 sonnet×4 · pace step · stages>
 - **Pace:** <step | plan | auto>
 - **Branch:** <branch name>
 - **Status:** <planning | approved | building | reviewing | finishing | ready | done | stopped>
@@ -112,7 +112,7 @@ Edit these before the build stage to steer: the devs build from exactly what is 
 
 ## Log
 
-- <YYYY-MM-DD> <decision asked and answered, brief edited by the user, finding confirmed or fixed, escalation, probe or QA result>
+- <YYYY-MM-DD> <decision asked and answered, brief edited by the user, finding confirmed, fixed, refuted or withdrawn, verdict of a review round, escalation, probe or QA result>
 
 ## Commit plan
 

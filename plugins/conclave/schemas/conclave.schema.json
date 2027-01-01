@@ -34,7 +34,7 @@
         "plan",
         "auto"
       ],
-      "default": "step",
+      "default": "plan",
       "description": "How often the lead pauses during a T2/T3 task: step after every stage (plan, build, review, finish), plan only after the plan document is written, auto only when a decision is needed. --pace on /conclave overrides it."
     },
     "components": {

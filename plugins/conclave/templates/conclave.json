@@ -3,7 +3,7 @@
   "name": "MyProject",
   "base": "origin/main",
   "summary": "One or two sentences: what the project is and who runs it.",
-  "pace": "step",
+  "pace": "plan",
 
   "components": [
     {

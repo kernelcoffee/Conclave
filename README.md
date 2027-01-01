@@ -35,7 +35,7 @@ claude plugin install conclave@conclave
 1. Once per project: `/conclave:init`. Review the generated `.claude/conclave.json`, fill
    the `TODO` values (stakes, threat model, pitfalls), fix any command it could not verify.
 2. `/conclave <task>`. The lead prints a triage line such as
-   `Tier T2 · backend · ~9 agents · opus×7 sonnet×2 · pace step · build → review → finish`
+   `Tier T2 · backend · ~9 agents · opus×7 sonnet×2 · pace plan · build → review → finish`
    and writes a plan document to `docs/plans/<date>-<slug>.md`. The document leads with
    an Analysis (request, current state with file references, constraints, unknowns),
    then the functional spec (why, goals, non-goals, acceptance criteria, the decisions
@@ -56,12 +56,14 @@ claude plugin install conclave@conclave
    reminds you to switch back when the run ends. A redesign or a
    new feature with an open shape gets `--design`: a design study proposes the model and
    argues the alternatives, on the Analysis you confirmed, before the spec is written.
-4. One stage at a time. With the default pace, the lead pauses after each of build,
-   review and finish with a short summary of what changed and what was caught, and the
-   document updated. You say go, or edit the Briefs section first: the next stage builds
-   from what the document says. `--pace plan` and `--pace auto` run the three stages
-   through after the approval, pausing only on decisions. A T1 task gets a short plan and
-   the same approval before the change; T0 has none.
+4. Build, review and finish. With the default pace, `plan`, the three stages run through
+   after your approval, pausing only on decisions, and the hand comes back at the end with
+   the summary and the commit proposal. `--pace step` also pauses after each of the three
+   stages with a short summary of what changed and what was caught, and the document
+   updated: you say go, or edit the Briefs section first, and the next stage builds from
+   what the document says. `--pace auto` also pauses only on decisions. A profile that
+   sets `pace` keeps that value. A T1 task gets a short plan and the same approval before
+   the change; T0 has none.
 5. A session can end between stages. `/conclave:continue` (or `/conclave` with no task)
    resumes at the next stage from the document and the run state in `.claude/conclave/`.
 6. When the finish stage reports `ready_to_commit`, the lead proposes commits in the
@@ -78,14 +80,15 @@ flowchart LR
     init["/conclave:init"] --> task["/conclave task"]
     task --> plan["plan document<br/>docs/plans/"]
     plan -->|"you approve"| build["build stage"]
-    build -->|"pause"| review["review stage"]
-    review -->|"pause"| finish["finish stage"]
+    build -->|"pause at step"| review["review stage"]
+    review -->|"pause at step"| finish["finish stage"]
     finish --> commit["commits in slices<br/>you approve each"]
     plan -. "edit the Briefs<br/>to steer" .-> build
 ```
 
-Nothing to the right of the plan document runs before you approve it; every later arrow
-is a pause you release.
+Nothing to the right of the plan document runs before you approve it. After that, the
+stages stop between one another only at pace `step` or on a decision, and each commit
+waits for your approval.
 
 Add `--dry-run` to see the triage and the plan without spending anything, `--tier N` to
 force a tier, `--design` to force the design study (the proposal, after the analysis).

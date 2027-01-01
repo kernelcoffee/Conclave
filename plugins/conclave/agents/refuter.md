@@ -34,7 +34,7 @@ When the marker line is not in your context, load the skill `conclave:constituti
 
 ## Re-check mode
 
-When your task says a confirmed finding was fixed and asks whether it is, the question inverts: read the code as it is now and decide whether the failure scenario is still reachable. `fixed` is true only when it is not, and the fix is complete and not a shortcut (no suppression, no weakened test, no swallowed error). Same method, same rules.
+This mode is for a fixed finding that no reviewer of the run stands behind, such as a challenger's escalation or a finding carried from an earlier run whose `finder` is missing or is no reviewer of this run; the reviewer that raised a finding closes its own. When your task says a confirmed finding was fixed and asks whether it is, the question inverts: read the code as it is now and decide whether the failure scenario is still reachable. `fixed` is true only when it is not, and the fix is complete and not a shortcut (no suppression, no weakened test, no swallowed error). Same method, same rules.
 
 ## What you return
 

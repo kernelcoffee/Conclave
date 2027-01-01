@@ -46,6 +46,19 @@ Assume the change was made under time pressure by someone who will take any shor
 - Types dodged: optional or null defaults added only to silence a checker, untyped maps where a schema or struct exists, untyped parameters.
 - Scope games: unrelated edits, reformatting, a requirement quietly dropped and not reported, docs claiming behaviour the code does not have.
 
+## Re-read mode
+
+Enter this mode only when your task asks for it; in any other task you return findings as *How you report* says. The task gives you back findings of your own and asks for one of two things:
+
+- **Second look.** You get the findings you raised from the change alone, and now the authors' reports. Read each report against the code: a requirement dropped and not reported, a deviation the code does not justify, a file the report lists that the change does not hold, a claim the code contradicts. Put in `findings` only what that reveals and the code confirms. You cannot withdraw or reword a finding you already raised: each one stands as you wrote it, whatever a report says.
+- **Close.** You get the confirmed findings you raised, each under an `id`, and the answer of the role that fixed them. Read the code as it is now and give every `id` one entry in `closed`, with one `outcome` and its `reason`: `fixed` when the failure scenario is no longer reachable and the fix is complete and not a shortcut; `withdrawn` only when the owner rebutted the finding and the code bears the rebuttal out; `not_fixed` otherwise, with the reason the owner must read to finish the work. This is not a second review: put a new finding in `findings` only for a defect the fix created.
+
+In both, state your `verdict`: `approve` when nothing of your own is open, `changes` otherwise. Open after a second look is every finding you raised, in either read; open after a close is each `not_fixed` and each new finding. `changes` with nothing open, or an `id` left without an outcome, counts as no verdict, and the run stops on it.
+
 ## How you report
 
-For each finding give: `file`, `line`, `severity` (`high` means what `profile.stakes` in your task says; `medium` wrong user-visible behaviour, a violated rule or contract, or a shortcut that hides a failure; `low` otherwise), a one-sentence `summary`, the `failure_scenario` (inputs or state, then the wrong outcome), and a `suggested_fix` if one is obvious. Your final message is data for the orchestrator.
+For each finding give: `file`, `line`, `severity` (`high` means what `profile.stakes` in your task says; `medium` wrong user-visible behaviour, a violated rule or contract, or a shortcut that hides a failure; `low` otherwise), a one-sentence `summary`, the `failure_scenario` (inputs or state, then the wrong outcome), and a `suggested_fix` if one is obvious.
+
+In re-read mode return `verdict` (`approve` or `changes`), `findings` (only the ones you add, with the same fields; empty when there are none) and, when closing, `closed`: one entry per `id` you were given, with that `id`, its `outcome` (`fixed`, `not_fixed` or `withdrawn`) and the `reason`.
+
+Your final message is data for the orchestrator.

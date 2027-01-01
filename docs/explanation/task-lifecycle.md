@@ -126,9 +126,17 @@ needs, so the lead can pause between stages and the user can read, edit and resu
 | `finish` | tests, docs with audit, QA | `accepted` or `not-ready`, `commit_plan` |
 
 Pace is the lead's setting, from `--pace` on the command, else `profile.pace`, else
-`step`: `step` pauses after every stage, `plan` only after the plan, `auto` launches
+`plan`: `step` pauses after every stage, `plan` only after the plan, `auto` launches
 `stage: "all"` and pauses only on decisions. T1 always pauses once, after the Analysis and the brief are
 written and before any code; T0 has no plan document.
+
+A resumed run keeps the pace on the Pace line of its plan document, whatever the profile
+says by then. A `--pace` or `--auto` on the command that resumes it wins, as in
+`/conclave --pace step` with no task text; the lead writes it on the document's Pace and
+Tier lines and logs the change. `/conclave:continue` takes only a slug, so there you edit
+the Pace line instead. The profile's value, then the default, apply only when that line is
+missing or names no pace. One run cannot be re-paced, by flag or by that line: one already
+launched as a single `exec.stage: "all"` run (pace `auto`, after the approval).
 
 `plan-team` runs two stages through `exec.stage`: `analysis` makes one architect call and
 returns `{ status: "stage-done", stage: "analysis", next_stage: "plan", task, analysis,

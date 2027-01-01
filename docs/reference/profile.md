@@ -29,7 +29,7 @@ scope gate catches it, and an untracked profile is proposed for a commit first. 
 
 ## The profile
 
-`.claude/conclave.json` describes the project: `pace` (how often a task pauses), `components` (each with `paths`, `tests`,
+`.claude/conclave.json` describes the project: `pace` (how often a task pauses: `step`, `plan` or `auto`, default `plan`; `/conclave:init --force` keeps an existing value), `components` (each with `paths`, `tests`,
 `stacks`, `checks`, optional `build`, `e2e`, `coverage`, `setup`, `pitfalls`,
 `conventions`, `ui`), `contracts` between components, `stakes` (what severity `high`
 means here), `security.threat_model`, `docs` (including `docs.plans`, where plan documents go, and `docs.commit_plans`, default `false`: plan documents stay out of commits and the lead ignores the plans directory; `true` commits them with the change; `docs.diataxis`, a yes or no the user sets for each project with no default, see "Documentation layout"), `devops`, `gates`, `git`, `models`,

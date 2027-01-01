@@ -136,6 +136,14 @@
   /conclave:plan asks before its first launch; whoever uses the key checks first that git lists each file
   and that it does not lead out of the project; the T1 reviewer's prompt, the audit and the release carry the same pointer to it; the check is first run
   on known-bad variants as well;
+- the profile template, the lead's fallback, /conclave:init and the `--pace` line of /conclave state the
+  default pace the schema declares, which is one of its `enum`; the check is first run on known-bad
+  variants as well;
+- that default is `plan`, so the places cannot all go back to `step` together; the schema accepts a
+  profile at `step`, `plan` or `auto` or without a pace and rejects any other value; the lead and the
+  skills still say what each pace does; each check is first run on known-bad variants as well;
+- /conclave:continue takes the pace of a resumed run from the Pace line of its plan document; the check
+  is first run on known-bad variants as well;
 - .github/workflows/ci.yml runs each tests/test_gate_*.py file; the check is first run on known-bad
   workflows as well;
 - each of docs/tutorials/, docs/how-to/, docs/reference/ and docs/explanation/ that exists has
@@ -5352,6 +5360,292 @@ for problem in frozen_test_problems(real_lead):
 if len(errors) == errors_before_frozen:
     ok(f"the lead restores an agent's edit to a frozen test, proves it, and takes new sums only after the user's own correction "
        f"({len(BAD_FROZEN)} bad variants rejected)")
+
+
+# The default pace is written in five places under plugins/conclave that this check ties together (the user
+# documentation states it too and is not checked): the schema declares it, and the template, the lead's
+# fallback, what init proposes and the `--pace` line of the conclave skill repeat it. Each prose statement
+# is read from the one line that makes it, since the other paces are named there too.
+CONCLAVE_SKILL_REL = "skills/conclave/SKILL.md"
+PACE_STATEMENTS = {  # file -> (how the line starts, the words that name the default)
+    LEAD_REL: ("Pace comes from", re.compile(r"else `profile\.pace`, else `([^`]*)`")),
+    INIT_REL: ("- **Pace.**", re.compile(r'Propose `"pace": "([^"]*)"`')),
+    CONCLAVE_SKILL_REL: ("- `--pace ", re.compile(r"`([^`]*)` \(the default\b")),
+}
+PACE_FILES = [SCHEMA_REL, TEMPLATE_REL, *PACE_STATEMENTS]
+
+
+def default_pace_problems(texts):
+    """Every file of PACE_FILES (relative path -> text) that states another default pace than the
+    schema, or none; or the schema alone when it declares no usable default."""
+    try:
+        pace = json.loads(texts[SCHEMA_REL])["properties"]["pace"]
+        values = pace["enum"]
+        template_pace = json.loads(texts[TEMPLATE_REL]).get("pace")
+    except (json.JSONDecodeError, KeyError, TypeError) as e:
+        return [f"{SCHEMA_REL} or {TEMPLATE_REL}: cannot read `pace` ({e!r})"]
+    if "default" not in pace:
+        return [f"{SCHEMA_REL}: `pace` declares no default"]
+    default = pace["default"]
+    if default not in values:
+        return [f"{SCHEMA_REL}: the default of `pace`, {default!r}, is not one of {values}"]
+    stated = {TEMPLATE_REL: [] if template_pace is None else [template_pace]}
+    for rel, (start, statement) in PACE_STATEMENTS.items():
+        stated[rel] = statement.findall(anchored_line(texts[rel], start) or "")
+    problems = []
+    for rel, found in stated.items():
+        if not found:
+            problems.append(f"{rel}: states no default pace; {SCHEMA_REL} declares {default!r}")
+        elif set(found) != {default}:
+            problems.append(f"{rel}: states {' and '.join(map(repr, found))} as the default pace; {SCHEMA_REL} declares {default!r}")
+    return problems
+
+
+GOOD_PACE = {
+    SCHEMA_REL: json.dumps({"properties": {"pace": {"enum": ["step", "plan", "auto"], "default": "plan"}}}),
+    TEMPLATE_REL: json.dumps({"pace": "plan"}),
+    LEAD_REL: "Pace comes from `--pace step|plan|auto`, else `profile.pace`, else `plan`. Say it (`· pace step`).",
+    INIT_REL: '- **Pace.** Propose `"pace": "plan"` (run through); the user sets `step` to stop after every stage.',
+    CONCLAVE_SKILL_REL: "- `--pace step|plan|auto`: `step` pauses; `plan` (the default, or `profile.pace`) runs through.",
+}
+
+
+def pace_case(rel, old, new):
+    return text_case(GOOD_PACE, rel, old, new)
+
+
+BAD_PACES = {  # case -> (texts, the words of each problem expected)
+    "the schema at `step`, the others at `plan`": (
+        pace_case(SCHEMA_REL, '"default": "plan"', '"default": "step"'),
+        [f"{rel}: states 'plan' as the default pace; {SCHEMA_REL} declares 'step'" for rel in PACE_FILES[1:]]),
+    "a schema default outside the enum": (
+        pace_case(SCHEMA_REL, '"default": "plan"', '"default": "fast"'),
+        [f"{SCHEMA_REL}: the default of `pace`, 'fast', is not one of"]),
+    "a schema without a default": (
+        pace_case(SCHEMA_REL, ', "default": "plan"', ""), [f"{SCHEMA_REL}: `pace` declares no default"]),
+    "the template at `step`": (
+        pace_case(TEMPLATE_REL, "plan", "step"), [f"{TEMPLATE_REL}: states 'step' as the default pace"]),
+    "the template without a pace": (
+        pace_case(TEMPLATE_REL, '"pace": "plan"', ""), [f"{TEMPLATE_REL}: states no default pace"]),
+    "the lead falling back to `step`": (
+        pace_case(LEAD_REL, "else `plan`", "else `step`"), [f"{LEAD_REL}: states 'step' as the default pace"]),
+    "the lead without a fallback": (
+        pace_case(LEAD_REL, ", else `plan`", ""), [f"{LEAD_REL}: states no default pace"]),
+    "init proposing `step`": (
+        pace_case(INIT_REL, '"pace": "plan"', '"pace": "step"'), [f"{INIT_REL}: states 'step' as the default pace"]),
+    "init without its Pace line": (
+        pace_case(INIT_REL, "- **Pace.** ", "- "), [f"{INIT_REL}: states no default pace"]),
+    "the conclave skill calling `step` the default": (
+        {**GOOD_PACE, CONCLAVE_SKILL_REL: "- `--pace step|plan|auto`: `step` (the default, or `profile.pace`) pauses; `plan` runs through."},
+        [f"{CONCLAVE_SKILL_REL}: states 'step' as the default pace"]),
+    "the conclave skill calling two paces the default": (
+        pace_case(CONCLAVE_SKILL_REL, "`step` pauses", "`step` (the default) pauses"),
+        [f"{CONCLAVE_SKILL_REL}: states 'step' and 'plan' as the default pace"]),
+    "the conclave skill naming no default": (
+        pace_case(CONCLAVE_SKILL_REL, " (the default, or `profile.pace`)", ""),
+        [f"{CONCLAVE_SKILL_REL}: states no default pace"]),
+}
+errors_before_pace = len(errors)
+if default_pace_problems(GOOD_PACE):
+    fail(f"default pace check rejects valid files: {default_pace_problems(GOOD_PACE)}")
+for case, (texts, expected) in BAD_PACES.items():
+    expect_problems("default pace check", case, default_pace_problems(texts), expected)
+for problem in default_pace_problems({rel: (PLUGIN / rel).read_text() for rel in PACE_FILES}):
+    fail(problem)
+if len(errors) == errors_before_pace:
+    ok(f"the {len(PACE_FILES)} places that state the default pace agree ({len(BAD_PACES)} bad variants rejected)")
+
+
+# The check above holds the places together and would pass with all of them back at `step`. The user
+# chose `plan`: after the approval a project that names no pace gets the hand back at the commit proposal.
+DECIDED_PACE = "plan"
+
+
+def decided_pace_problems(schema_text):
+    """A problem when the schema, which default_pace_problems makes the other places follow, declares
+    another default than the one the user chose."""
+    declared = json.loads(schema_text)["properties"]["pace"].get("default")
+    return [] if declared == DECIDED_PACE else [
+        f"{SCHEMA_REL}: the default of `pace` is {declared!r}; the user chose {DECIDED_PACE!r}"]
+
+
+STEP_EVERYWHERE = {
+    **pace_case(SCHEMA_REL, '"default": "plan"', '"default": "step"'),
+    TEMPLATE_REL: json.dumps({"pace": "step"}),
+    LEAD_REL: GOOD_PACE[LEAD_REL].replace("else `plan`", "else `step`"),
+    INIT_REL: GOOD_PACE[INIT_REL].replace('"pace": "plan"', '"pace": "step"'),
+    CONCLAVE_SKILL_REL: "- `--pace step|plan|auto`: `step` (the default, or `profile.pace`) pauses; `plan` runs through.",
+}
+errors_before_decided = len(errors)
+if decided_pace_problems(GOOD_PACE[SCHEMA_REL]):
+    fail("decided pace check rejects a schema whose default is the one the user chose")
+if default_pace_problems(STEP_EVERYWHERE):
+    fail(f"decided pace check: the places of its bad case do not agree on `step`: {default_pace_problems(STEP_EVERYWHERE)}")
+expect_problems("decided pace check", "every place back at `step`", decided_pace_problems(STEP_EVERYWHERE[SCHEMA_REL]),
+                "the default of `pace` is 'step'")
+for problem in decided_pace_problems((PLUGIN / SCHEMA_REL).read_text()):
+    fail(problem)
+if len(errors) == errors_before_decided:
+    ok(f"the default pace is {DECIDED_PACE!r} (every place back at `step` rejected)")
+
+
+# The schema is what /conclave:init validates a profile against. A profile that names a pace keeps it,
+# so all three stay valid; one without the key is valid too, and the lead resolves the default.
+NO_PACE = object()
+ACCEPTED_PACES = {"`step`": "step", "`plan`": "plan", "`auto`": "auto", "no pace": NO_PACE}
+REJECTED_PACES = {
+    "an unknown pace": "fast", "a pace in capitals": "Plan", "a pace with a trailing space": "plan ", "an empty pace": "",
+    "null": None, "a boolean": True, "a number": 1, "a list": ["plan"], "an object": {"default": "plan"},
+}
+
+
+def pace_value_problems(pace_schema):
+    """Every pace (case -> value) judged the wrong way by the profile schema with pace_schema as its `pace`."""
+    judge = {**schema, "properties": {**schema["properties"], "pace": pace_schema}}
+    problems = []
+    for expected, cases in ((True, ACCEPTED_PACES), (False, REJECTED_PACES)):
+        for case, value in cases.items():
+            profile = {key: kept for key, kept in template.items() if key != "pace"}
+            if value is not NO_PACE:
+                profile["pace"] = value
+            try:
+                jsonschema.validate(profile, judge)
+                valid = True
+            except jsonschema.ValidationError:
+                valid = False
+            if valid is not expected:
+                problems.append(f"{SCHEMA_REL}: a profile with {case} is {'accepted' if valid else 'rejected'}")
+    return problems
+
+
+if "jsonschema" in sys.modules:  # its absence is reported once above
+    errors_before_values = len(errors)
+    real_pace = schema["properties"]["pace"]
+    for case, pace_schema, expected in [
+        ("a schema without `step`", {**real_pace, "enum": ["plan", "auto"]}, "a profile with `step` is rejected"),
+        ("a schema with a fourth pace", {**real_pace, "enum": ["step", "plan", "auto", "fast"]},
+         "a profile with an unknown pace is accepted"),
+        ("a schema without an enum", {"type": "string"},
+         [f"a profile with {name} is accepted" for name, value in REJECTED_PACES.items() if isinstance(value, str)]),
+    ]:
+        expect_problems("pace value check", case, pace_value_problems(pace_schema), expected)
+    for problem in pace_value_problems(real_pace):
+        fail(problem)
+    if len(errors) == errors_before_values:
+        ok(f"a profile validates with {len(ACCEPTED_PACES)} forms of `pace` and is rejected with {len(REJECTED_PACES)} "
+           "(3 bad schemas rejected)")
+
+
+# The default moved, not the paces: `step` still stops after each stage, `plan` and `auto` run the three
+# stages through, no pace shortens the approval, and the run ends at the summary and the commit proposal.
+# The flag comes first, then the profile.
+STAGES_HEADING = "## T2 and T3: run the team, one stage at a time"
+PACE_MEANING = [
+    (LEAD_REL, None, "description: Team lead", ["pauses between stages when the pace asks for it"]),
+    (LEAD_REL, "## Triage", "Pace comes from", [
+        "`--pace step|plan|auto` (`--auto` means `auto`), else `profile.pace`, else ",
+        "Pace governs only the pauses after the build, review and finish stages",
+        "`step` pauses after each of them, `plan` and `auto` run them through and pause only on decisions",
+        "The approval of the plan document and the analysis checkpoint at T2 and T3 are not pace settings; they always happen"]),
+    (LEAD_REL, STAGES_HEADING, "- **Then `build`", [
+        "show the stage summary, and pause if pace is `step`", "Pace `plan` and `auto` run these three without pausing"]),
+    (LEAD_REL, STAGES_HEADING, "- `accepted`", ["summarise in a few lines what was built", "Then propose the commit"]),
+    (CONCLAVE_SKILL_REL, "## Arguments", "- `--pace ", [
+        "`step` pauses after every stage", "`plan` (the default, or `profile.pace`) pauses only after the plan",
+        "`auto` runs through and pauses only on decisions", "`--auto` is `--pace auto`"]),
+    (INIT_REL, "## 1. Scan", "- **Pace.**", [
+        "build, review and finish run through after the plan is approved", "the hand comes back at the commit proposal",
+        "the user sets `step` to stop after every stage"]),
+]
+errors_before_meaning = len(errors)
+if project_wording_problems(wording_texts(entries=PACE_MEANING), PACE_MEANING):
+    fail("pace meaning check rejects valid files")
+bad_meanings = 0
+for entry in PACE_MEANING:
+    rel, _, start, needles = entry
+    for needle in (None, *needles):
+        expect_problems("pace meaning check", f"{rel}, {start!r} without {needle!r}",
+                        project_wording_problems(wording_texts(entry, needle, PACE_MEANING), PACE_MEANING),
+                        f"no block starting {start!r}" if needle is None else f"{start!r} no longer says {needle!r}")
+        bad_meanings += 1
+for problem in project_wording_problems({entry[0]: (PLUGIN / entry[0]).read_text() for entry in PACE_MEANING}, PACE_MEANING):
+    fail(problem)
+if len(errors) == errors_before_meaning:
+    ok(f"the lead and the skills say what each pace does and where the hand comes back ({bad_meanings} bad variants rejected)")
+
+
+# A run keeps the pace it started with: the plan document's Pace line is the only record of it a later
+# session has. Resolved again from the profile, a run started with `--pace step` would go on at the
+# default, without the stops the user asked for. Only a flag on the command that resumes the run
+# (`/conclave --pace step` with no task text) comes before that line.
+CONTINUE_LAUNCH_STEP = "5. Print the triage line"
+DOCUMENT_PACE = re.compile(r"\bPace\b[^.;]*\bdocument\b|\bdocument\b[^.;]*\bPace\b")
+
+
+def resumed_pace_problems(continue_text):
+    """A problem when the launch step of the continue skill does not take the pace from the Pace line
+    of the plan document, or does not put a `--pace` flag before it."""
+    step = anchored_line(continue_text, CONTINUE_LAUNCH_STEP)
+    if step is None:
+        return [f"{CONTINUE_REL}: no line starting {CONTINUE_LAUNCH_STEP!r}"]
+    recorded = DOCUMENT_PACE.search(step)
+    if recorded is None:
+        return [f"{CONTINUE_REL}: the launch step does not take the pace from the plan document's Pace line, so a run "
+                "started with `--pace step` resumes at the default pace"]
+    return [] if "`--pace`" in step[:recorded.start()] else [
+        f"{CONTINUE_REL}: the launch step does not put a `--pace` flag before the plan document's Pace line, so a "
+        "flag given on the command that resumes a run is ignored"]
+
+
+RESUMED_PACE = "5. Print the triage line from the document. A `--pace` given on the command wins; else the Pace line of the document."
+BAD_RESUMED_PACES = {  # case -> (the continue skill, the words of the problem expected)
+    "a launch step that names no source": (
+        "5. Print the triage line from the document, then pause when the pace says so.",
+        "does not take the pace from the plan document"),
+    "no launch step": ("5. Launch it.", "no line starting"),
+    "the document ranked above the flag": (
+        "5. Print the triage line. The pace is the one on the Pace line of its plan document; only when that line is "
+        "missing, a `--pace` flag, the profile, then the default.", "does not put a `--pace` flag before"),
+    "a launch step that names no flag": (
+        "5. Print the triage line, then launch at the pace of the document's Pace line.", "does not put a `--pace` flag before"),
+}
+# The lead says the same of a resumed run where it defines the pace, and a pace the user chose also
+# survives a profile written again from the template, which holds the default.
+KEPT_PACE_WORDING = [
+    (LEAD_REL, "## Triage", "Pace comes from", [
+        "A resumed run keeps the pace on the Pace line of its plan document",
+        "unless the command that resumes it gives `--pace` or `--auto`"]),
+    (CONTINUE_REL, "## Steps", CONTINUE_LAUNCH_STEP, [
+        "write it on the Pace line of the plan document", "on its Tier line, which repeats it", "log the change",
+        "whatever the profile says now",
+        "only when the line is missing or names no pace"]),
+    (INIT_REL, "## 1. Scan", "- **Pace.**", [
+        "With `--force` over a profile that already has `pace`", "read that value before you overwrite the file",
+        "carry it over without asking"]),
+]
+
+
+errors_before_resumed = len(errors)
+if resumed_pace_problems(RESUMED_PACE):
+    fail(f"resumed pace check rejects a valid launch step: {resumed_pace_problems(RESUMED_PACE)}")
+for case, (text, expected) in BAD_RESUMED_PACES.items():
+    expect_problems("resumed pace check", case, resumed_pace_problems(text), expected)
+if project_wording_problems(wording_texts(entries=KEPT_PACE_WORDING), KEPT_PACE_WORDING):
+    fail("kept pace wording check rejects valid files")
+bad_kept = 0
+for entry in KEPT_PACE_WORDING:
+    rel, _, start, needles = entry
+    for needle in (None, *needles):
+        expect_problems("kept pace wording check", f"{rel}, {start!r} without {needle!r}",
+                        project_wording_problems(wording_texts(entry, needle, KEPT_PACE_WORDING), KEPT_PACE_WORDING),
+                        f"no block starting {start!r}" if needle is None else f"{start!r} no longer says {needle!r}")
+        bad_kept += 1
+for problem in (resumed_pace_problems((PLUGIN / CONTINUE_REL).read_text())
+                + project_wording_problems({entry[0]: (PLUGIN / entry[0]).read_text() for entry in KEPT_PACE_WORDING}, KEPT_PACE_WORDING)):
+    fail(problem)
+if len(errors) == errors_before_resumed:
+    ok(f"a resumed run keeps its recorded pace unless a flag changes it, and init --force keeps the profile's "
+       f"({len(BAD_RESUMED_PACES) + bad_kept} bad variants rejected)")
 
 
 # CI runs each gate test file as a command of its own. The file is read as text (no YAML parser is

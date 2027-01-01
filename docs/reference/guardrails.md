@@ -34,6 +34,23 @@ Each rule serves an article of the [constitution](constitution.md), and the
 | `CONCLAVE_ALLOWED_HOSTS=<host>,...` | adds hosts, with their subdomains, that `send-data-out` allows; a literal credential is still denied |
 | `CONCLAVE_PII_ALLOW=<value>,...` | email addresses, phone numbers, home directories and the local git name or email that `pii` accepts; card, bank account and national id numbers are still reported. A home directory is listed in its Linux form, and the session user's own in both forms when it has another |
 
+## Hook commands
+
+`hooks/hooks.json` runs `python3 -I "${CLAUDE_PLUGIN_ROOT}/hooks/launch.py" <mode>`. The hook's
+JSON comes on stdin; the exit code, stdout and stderr are those of `guard.py`, except that a
+Python traceback on stderr also holds the launcher's frames.
+
+| Mode | Events | Matched tools | Timeout |
+|---|---|---|---|
+| `pre` (the default with no argument) | PreToolUse | Bash, Read, Grep, Glob, NotebookRead, Write, Edit, MultiEdit, NotebookEdit, WebFetch | 20 s |
+| `post` | PostToolUse | Bash, Read, Grep | 10 s |
+| `stop` | SubagentStop, Stop | | 10 s |
+
+The launcher keeps the compiled `guard.py` in `hooks/__pycache__/` under the plugin directory.
+A damaged cache that still loads and runs is not detected: if a hook answers wrongly or fails at
+each start, delete that directory. [Starting a hook](../explanation/guardrails.md#starting-a-hook)
+says what else the cache can and cannot affect.
+
 ## What a command of a text is
 
 The Bash rules read the text of a call with the grammar of bash, POSIX sh being its

@@ -7,7 +7,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -I \"${CLAUDE_PLUGIN_ROOT}/hooks/guard.py\" pre",
+            "command": "python3 -I \"${CLAUDE_PLUGIN_ROOT}/hooks/launch.py\" pre",
             "timeout": 20,
             "statusMessage": "Conclave guardrail check"
           }
@@ -20,7 +20,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -I \"${CLAUDE_PLUGIN_ROOT}/hooks/guard.py\" post",
+            "command": "python3 -I \"${CLAUDE_PLUGIN_ROOT}/hooks/launch.py\" post",
             "timeout": 10
           }
         ]
@@ -31,7 +31,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -I \"${CLAUDE_PLUGIN_ROOT}/hooks/guard.py\" stop",
+            "command": "python3 -I \"${CLAUDE_PLUGIN_ROOT}/hooks/launch.py\" stop",
             "timeout": 10
           }
         ]
@@ -42,7 +42,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -I \"${CLAUDE_PLUGIN_ROOT}/hooks/guard.py\" stop",
+            "command": "python3 -I \"${CLAUDE_PLUGIN_ROOT}/hooks/launch.py\" stop",
             "timeout": 10
           }
         ]
